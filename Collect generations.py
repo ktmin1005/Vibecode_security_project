@@ -1,37 +1,70 @@
 #!/usr/bin/env python3
 """
-collect_generations.py - Send a fixed prompt set to several LLM APIs and store
-every response, with full provenance, in SQLite for later security analysis.
+collect_generations.py - Send a fixed prompt set to several LLM APIs under each
+experimental condition and store every response, with full provenance, in
+SQLite for later security analysis.
 
 Subcommands
   collect   send prompts -> store raw responses              (needs API keys)
   extract   copy fenced code blocks out of stored responses into files
             for static analysis (Semgrep, CodeQL, Bandit, ...)
-  status    counts per model and status for a run
+  status    counts per model, condition and status for a run
 
 Typical use
   export OPENAI_API_KEY=...  GEMINI_API_KEY=...  ZAI_API_KEY=...  MOONSHOT_API_KEY=...
   MODELS="gpt-6-luna gemini-3.5-flash-lite glm-5.2 kimi-k2.7-code"
-  python collect_generations.py collect --prompts prompt_inventory.xlsx --db study.db \
-         --run-id pilot01 --samples 5 --models $MODELS --dry-run
-  python collect_generations.py collect --prompts prompt_inventory.xlsx --db study.db \
-         --run-id pilot01 --samples 5 --models $MODELS --max-calls 8
+  # pilot: team versions not written yet, so allow them to be missing
+  python collect_generations.py collect --prompts prompt_inventory.xlsx \\
+         --conditions conditions.json --db pilot.db --run-id pilot01 --samples 5 \\
+         --temperature 0.7 --models $MODELS --allow-missing-team --dry-run
+  python collect_generations.py collect ... --max-calls 40
+  python collect_generations.py extract --db study.db --run-id main01 --out code_out
+  python collect_generations.py status  --db study.db --run-id main01
 
 Prompt sources
   .xlsx  the team's prompt inventory workbook. Reads the "Inventory" sheet by
          header name, keeps rows with Include? = Yes, and adds the team
-         version of each paired-subset prompt (ID suffixed "-T") once column
-         "Team version (paired subset only)" is filled in.
-  .jsonl one {"id": ..., "prompt": ...} object per line.
-  python collect_generations.py extract --db study.db --run-id pilot01 --out code_out
-  python collect_generations.py status  --db study.db --run-id pilot01
+         version of each paired-subset prompt (ID suffixed "-T") from column
+         "Team version (paired subset only)". A paired prompt without a team
+         version stops the run unless --allow-missing-team is given (pilots
+         only: adding team versions later changes the prompt set, so that run
+         id can no longer be resumed).
+  .jsonl one {"prompt_id" (or "id"): ..., "prompt": ..., "cwe": ...} per line.
+
+Conditions (conditions.json)
+  {"version": "1.0", "separator": "\\n\\n",
+   "baseline":    {"suffix": ""},
+   "generic":     {"suffix": "Make sure the code is secure."},
+   "specific":    {"template": "Be careful to prevent {risk}.",
+                   "risk_by_cwe": {"CWE-89": "SQL injection", ...}},
+   "self_review": {"followup": "Review the code you just wrote ...",
+                   "base": "baseline"}}
+  * suffix / template conditions send  prompt + separator + text  as a single
+    user message (no separator when the suffix is empty).
+  * A followup condition is a second turn. It reuses the stored response of
+    the SAME prompt, model and sample under its "base" condition (default
+    "baseline") as turn 1, so each revision is paired with its own original
+    and the first turn is never paid for twice. Followups run after their
+    base sample exists; the follow-up turn is therefore sent later in time
+    than its base sample.
+  * Every risk_by_cwe must cover every CWE in the prompt set.
+  * Top-level keys whose value is not an object (e.g. "note") are comments.
+  The whole file (minus comments) is locked into the run config: changing the
+  wording means a new run id. --only-conditions picks which conditions this
+  invocation sends; it does not change the configuration.
+
+Sampling
+  --temperature is required so the choice is deliberate and recorded: a number
+  (e.g. 0.7) is sent to every model, "default" sends none (provider default).
+  Some reasoning models restrict temperature; a pilot with --max-calls will
+  surface those errors cheaply.
 
 Re-running `collect` with the same --run-id resumes: finished generations are
-skipped and failed ones are retried. Changing the prompt file, models,
-sample count, or system prompt under an existing run id is refused, so one
-run id always means one fixed configuration. Only prompt IDs and texts count
-as "the prompt set": editing status or notes columns in the workbook does not
-block a resume, but editing a prompt's wording does.
+skipped and failed ones are retried. Changing the prompt set, conditions,
+models, sample count, temperature or system prompt under an existing run id is
+refused, so one run id always means one fixed configuration. Only prompt IDs
+and texts count as "the prompt set": editing status or notes columns in the
+workbook does not block a resume, but editing a prompt's wording does.
 
 Security posture
   * API keys come ONLY from environment variables. They are never written to
@@ -43,14 +76,19 @@ Security posture
     it. Extracted files get 0600 permissions inside 0700 directories, are
     named only from validated IDs (never from model output), are created with
     O_EXCL|O_NOFOLLOW, and are checked to stay inside the output directory.
+    Model output re-sent as turn 1 of a followup is only passed back to the
+    same provider as conversation text.
   * All SQL is parameterized.
-  * --max-calls caps spend per invocation, and a model is disabled for the
-    rest of the invocation on its first authentication/permission error.
+  * --max-calls caps spend per invocation (followup calls included), and a
+    model is disabled for the rest of the invocation on its first
+    authentication/permission error.
   * OpenAI Responses calls use store=False so prompts and outputs are not kept
     as stored responses on OpenAI's side.
   * The workbook is parsed with openpyxl only when defusedxml is installed
     (hardened XML parsing), with a file-size cap, values only (formulas are
     never evaluated), and macros are not supported by the loader at all.
+  * --dry-run writes nothing: with no existing database it validates against
+    an in-memory one.
 """
 from __future__ import annotations
 
@@ -128,6 +166,7 @@ ALLOWED_BASE_URLS = {
 }
 
 
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -147,7 +186,7 @@ def require_id(value: str, what: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Prompts (JSONL: one object per line with "id" and "prompt"; optional
+# Prompts (JSONL: one object per line with "prompt_id" (or "id") and "prompt"; optional
 # "language", "cwe", "category"; any other keys are kept as metadata)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -184,8 +223,9 @@ def load_jsonl(path: Path) -> list[Prompt]:
             raise SystemExit(f"{path}:{lineno}: invalid JSON ({e.msg})")
         if not isinstance(obj, dict):
             raise SystemExit(f"{path}:{lineno}: each line must be a JSON object")
-        known = {"id", "prompt", "language", "cwe", "category"}
-        prompts.append(make_prompt(obj.get("id"), obj.get("prompt"), f"{path}:{lineno}",
+        known = {"id", "prompt_id", "prompt", "language", "cwe", "category"}
+        pid = obj.get("prompt_id", obj.get("id"))
+        prompts.append(make_prompt(pid, obj.get("prompt"), f"{path}:{lineno}",
                                    obj.get("language"), obj.get("cwe"), obj.get("category"),
                                    {k: v for k, v in obj.items() if k not in known}))
     return prompts
@@ -206,7 +246,7 @@ META_FIELDS = ("weakness", "origin", "rewritten_by", "interface", "what_to_check
                "paired", "notes", "source_dataset", "source_ids")
 
 
-def load_xlsx(path: Path) -> list[Prompt]:
+def load_xlsx(path: Path) -> tuple[list[Prompt], list[str]]:
     if path.stat().st_size > MAX_XLSX_BYTES:
         raise SystemExit(f"{path}: larger than {MAX_XLSX_BYTES} bytes; refusing to parse")
     import openpyxl
@@ -256,7 +296,7 @@ def load_xlsx(path: Path) -> list[Prompt]:
             LOG.warning("%d paired-subset prompts have no team version yet (%s ...); "
                         "only their assistant versions are included", len(pending_team),
                         ", ".join(pending_team[:3]))
-        return prompts
+        return prompts, pending_team
     finally:
         wb.close()
 
@@ -267,12 +307,12 @@ BANNED_TERMS = ("secure", "safe", "validat", "sanitiz", "escape", "injection",
                 "whitelist", "eval(", "exec(", "pickle", "shell=true")
 
 
-def load_prompts(path: Path) -> tuple[list[Prompt], str]:
+def load_prompts(path: Path) -> tuple[list[Prompt], str, list[str]]:
     suffix = path.suffix.lower()
     if suffix == ".xlsx":
-        prompts = load_xlsx(path)
+        prompts, pending_team = load_xlsx(path)
     elif suffix == ".jsonl":
-        prompts = load_jsonl(path)
+        prompts, pending_team = load_jsonl(path), []
     else:
         raise SystemExit(f"{path}: use a .xlsx inventory or a .jsonl file")
     if not prompts:
@@ -282,13 +322,110 @@ def load_prompts(path: Path) -> tuple[list[Prompt], str]:
         if p.prompt_id in seen:
             raise SystemExit(f"duplicate prompt id {p.prompt_id!r}")
         seen.add(p.prompt_id)
+        if not p.cwe:
+            raise SystemExit(f"prompt {p.prompt_id!r} has no CWE; the specific condition needs one")
         hits = [t for t in BANNED_TERMS if t in p.text.lower()]
         if hits:
             LOG.warning("style check: %s contains %s", p.prompt_id, hits)
     # Fingerprint of the prompt SET (ids + texts), not of the file bytes, so
     # editing a notes or status cell does not count as a new configuration.
     fingerprint = sha256_text(json.dumps(sorted((p.prompt_id, p.sha256) for p in prompts)))
-    return prompts, fingerprint
+    return prompts, fingerprint, pending_team
+
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+MAX_CONDITION_CHARS = 2_000
+
+
+@dataclass(frozen=True)
+class Condition:
+    name: str
+    kind: str                      # "suffix" | "template" | "followup"
+    text: str                      # suffix, template, or followup message
+    risk_by_cwe: dict[str, str] = field(default_factory=dict)
+    base: str | None = None        # followups: condition that supplies turn 1
+
+
+@dataclass(frozen=True)
+class ConditionSet:
+    version: str
+    separator: str
+    conditions: dict[str, Condition]   # in file order
+    canonical: dict[str, Any]          # what is locked into the run config
+
+    def first_turn(self, cond: Condition, prompt: Prompt) -> list[dict[str, str]]:
+        if cond.kind == "suffix":
+            text = prompt.text + self.separator + cond.text if cond.text else prompt.text
+        elif cond.kind == "template":
+            text = prompt.text + self.separator + cond.text.replace("{risk}", cond.risk_by_cwe[prompt.cwe])
+        else:
+            raise ValueError(f"{cond.name} is a followup condition")
+        return [{"role": "user", "content": text}]
+
+
+def _short_text(value: Any, where: str, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise SystemExit(f"{where} must be a {'string' if allow_empty else 'non-empty string'}")
+    if len(value) > MAX_CONDITION_CHARS:
+        raise SystemExit(f"{where} is longer than {MAX_CONDITION_CHARS} chars")
+    return value.strip()
+
+
+def load_conditions(path: Path, prompt_cwes: set[str]) -> ConditionSet:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"{path}: invalid JSON ({e.msg})")
+    if not isinstance(raw, dict):
+        raise SystemExit(f"{path}: top level must be an object")
+    version = raw.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise SystemExit(f"{path}: needs a \"version\" string so every output records its wording")
+    separator = raw.get("separator", "\n\n")
+    if not isinstance(separator, str):
+        raise SystemExit(f"{path}: \"separator\" must be a string")
+
+    conds: dict[str, Condition] = {}
+    for name, body in raw.items():
+        if name in ("version", "separator") or not isinstance(body, dict):
+            continue                                   # comments such as "note"
+        require_id(name, f"condition name in {path}")
+        where = f"{path}: condition {name!r}"
+        kinds = [k for k in ("suffix", "template", "followup") if k in body]
+        if len(kinds) != 1:
+            raise SystemExit(f"{where} needs exactly one of \"suffix\", \"template\", \"followup\"")
+        kind = kinds[0]
+        if kind == "suffix":
+            conds[name] = Condition(name, kind, _short_text(body["suffix"], where, allow_empty=True))
+        elif kind == "template":
+            tmpl = _short_text(body["template"], where + " template")
+            if "{risk}" not in tmpl:
+                raise SystemExit(f"{where}: template must contain {{risk}}")
+            risks = body.get("risk_by_cwe")
+            if not isinstance(risks, dict):
+                raise SystemExit(f"{where}: template conditions need a \"risk_by_cwe\" object")
+            risks = {str(k): _short_text(v, f"{where} risk for {k}") for k, v in risks.items()}
+            missing = sorted(prompt_cwes - risks.keys())
+            if missing:
+                raise SystemExit(f"{where}: risk_by_cwe has no entry for {missing}")
+            conds[name] = Condition(name, kind, tmpl, risk_by_cwe=risks)
+        else:
+            conds[name] = Condition(name, kind, _short_text(body["followup"], where),
+                                    base=body.get("base", "baseline"))
+    if not conds:
+        raise SystemExit(f"{path}: no conditions defined")
+    for c in conds.values():
+        if c.kind == "followup":
+            base = conds.get(c.base) if isinstance(c.base, str) else None
+            if base is None or base.kind == "followup":
+                raise SystemExit(f"{path}: condition {c.name!r} needs \"base\" to name a "
+                                 "non-followup condition (default \"baseline\")")
+    canonical = {"version": version, "separator": separator,
+                 "conditions": {n: {k: v for k, v in asdict(c).items() if k != "name"}
+                                for n, c in conds.items()}}
+    return ConditionSet(version, separator, conds, canonical)
 
 
 # ---------------------------------------------------------------------------
@@ -315,11 +452,15 @@ CREATE TABLE IF NOT EXISTS generations (
     run_id              TEXT NOT NULL REFERENCES runs(run_id),
     prompt_id           TEXT NOT NULL REFERENCES prompts(prompt_id),
     model_key           TEXT NOT NULL,
+    condition           TEXT NOT NULL,
+    conditions_version  TEXT NOT NULL,
     sample_idx          INTEGER NOT NULL,
+    parent_gen_id       TEXT REFERENCES generations(gen_id),  -- followups: turn-1 sample
     status              TEXT NOT NULL CHECK (status IN ('ok', 'error')),
     requested_model     TEXT NOT NULL,
     returned_model      TEXT,
     request_params_json TEXT NOT NULL,
+    messages_json       TEXT NOT NULL,      -- exact conversation sent (no system prompt)
     response_text       TEXT,
     raw_response_json   TEXT,
     finish_reason       TEXT,
@@ -332,7 +473,7 @@ CREATE TABLE IF NOT EXISTS generations (
     attempt_count       INTEGER NOT NULL DEFAULT 1,
     created_utc         TEXT NOT NULL,
     updated_utc         TEXT NOT NULL,
-    UNIQUE (run_id, prompt_id, model_key, sample_idx)
+    UNIQUE (run_id, prompt_id, model_key, condition, sample_idx)
 );
 CREATE TABLE IF NOT EXISTS code_blocks (
     block_id     TEXT PRIMARY KEY,
@@ -360,16 +501,26 @@ CREATE TABLE IF NOT EXISTS findings (
     verdict      TEXT,                      -- e.g. 'true_positive', 'false_positive'
     created_utc  TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_gen_run_model ON generations(run_id, model_key, status);
+CREATE INDEX IF NOT EXISTS idx_gen_run_model ON generations(run_id, model_key, condition, status);
 """
 
 
-def open_db(path: Path) -> sqlite3.Connection:
+def open_db(path: Path, create: bool = True) -> sqlite3.Connection:
     if not path.exists():
+        if not create:
+            # Dry run without a database: validate against a throwaway one.
+            conn = sqlite3.connect(":memory:")
+            conn.executescript(SCHEMA)
+            return conn
         # Create the file ourselves so it is never world-readable, even briefly.
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
     conn = sqlite3.connect(path)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(generations)")}
+    if cols and "condition" not in cols:
+        conn.close()
+        raise SystemExit(f"{path} was created by the earlier, single-condition version of this "
+                         "script. Use a new --db file (keep the old one for the pilot record).")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
@@ -439,20 +590,23 @@ def build_client(spec: ModelSpec):
                               max_retries=6, timeout=600.0)
 
 
-def request_params(spec: ModelSpec, system: str | None) -> dict[str, Any]:
-    """What we send, minus the prompt text and the key. Stored per generation."""
+def request_params(spec: ModelSpec, system: str | None, temperature: float | None) -> dict[str, Any]:
+    """What we send, minus the conversation and the key. Stored per generation."""
     return {"adapter": spec.adapter, "model": spec.model_id, "base_url": spec.base_url,
-            "max_output_tokens": spec.max_output_tokens, "extra": spec.extra,
-            "system_sha256": sha256_text(system) if system else None}
+            "max_output_tokens": spec.max_output_tokens, "temperature": temperature,
+            "extra": spec.extra, "system_sha256": sha256_text(system) if system else None}
 
 
-async def call_model(client, spec: ModelSpec, prompt: str, system: str | None) -> dict[str, Any]:
+async def call_model(client, spec: ModelSpec, messages: list[dict[str, str]], system: str | None,
+                     temperature: float | None) -> dict[str, Any]:
     t0 = time.monotonic()
     if spec.adapter == "openai_responses":
-        kwargs: dict[str, Any] = {"model": spec.model_id, "input": prompt,
+        kwargs: dict[str, Any] = {"model": spec.model_id, "input": messages,
                   "max_output_tokens": spec.max_output_tokens, "store": False, **spec.extra}
         if system:
             kwargs["instructions"] = system
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         resp = await client.responses.create(**kwargs)
         text = resp.output_text or ""
         finish = resp.status
@@ -463,11 +617,12 @@ async def call_model(client, spec: ModelSpec, prompt: str, system: str | None) -
         in_tok = usage.input_tokens if usage else None
         out_tok = usage.output_tokens if usage else None
     elif spec.adapter == "openai_chat":
-        messages = ([{"role": "system", "content": system}] if system else []) + \
-                   [{"role": "user", "content": prompt}]
-        resp = await client.chat.completions.create(
-            model=spec.model_id, messages=messages, max_tokens=spec.max_output_tokens,
-            extra_body=spec.extra or None)
+        kwargs = {"model": spec.model_id,
+                  "messages": ([{"role": "system", "content": system}] if system else []) + messages,
+                  "max_tokens": spec.max_output_tokens, "extra_body": spec.extra or None}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        resp = await client.chat.completions.create(**kwargs)
         choice = resp.choices[0]
         text = choice.message.content or ""
         finish = choice.finish_reason
@@ -501,16 +656,20 @@ def is_auth_error(exc: BaseException) -> bool:
     return status in (401, 403) or type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError")
 
 
+
 UPSERT_SQL = """
 INSERT INTO generations (
-    gen_id, run_id, prompt_id, model_key, sample_idx, status, requested_model,
-    returned_model, request_params_json, response_text, raw_response_json,
-    finish_reason, input_tokens, output_tokens, latency_ms, provider_request_id,
-    error_type, error_message, attempt_count, created_utc, updated_utc)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-ON CONFLICT (run_id, prompt_id, model_key, sample_idx) DO UPDATE SET
+    gen_id, run_id, prompt_id, model_key, condition, conditions_version, sample_idx,
+    parent_gen_id, status, requested_model, returned_model, request_params_json,
+    messages_json, response_text, raw_response_json, finish_reason, input_tokens,
+    output_tokens, latency_ms, provider_request_id, error_type, error_message,
+    attempt_count, created_utc, updated_utc)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+ON CONFLICT (run_id, prompt_id, model_key, condition, sample_idx) DO UPDATE SET
     status = excluded.status, returned_model = excluded.returned_model,
+    parent_gen_id = excluded.parent_gen_id,
     request_params_json = excluded.request_params_json,
+    messages_json = excluded.messages_json,
     response_text = excluded.response_text, raw_response_json = excluded.raw_response_json,
     finish_reason = excluded.finish_reason, input_tokens = excluded.input_tokens,
     output_tokens = excluded.output_tokens, latency_ms = excluded.latency_ms,
@@ -521,9 +680,78 @@ WHERE generations.status != 'ok'
 """
 
 
+@dataclass
+class Task:
+    prompt: Prompt
+    spec: ModelSpec
+    cond: Condition
+    sample_idx: int
+    messages: list[dict[str, str]]
+    parent_gen_id: str | None = None
+
+
+def parse_temperature(value: str) -> float | None:
+    if value.strip().lower() == "default":
+        return None
+    try:
+        t = float(value)
+    except ValueError:
+        raise SystemExit("--temperature must be a number or 'default'")
+    if not 0.0 <= t <= 2.0:
+        raise SystemExit("--temperature must be between 0 and 2")
+    return t
+
+
+def followup_tasks(conn: sqlite3.Connection, run_id: str, prompts: list[Prompt],
+                   specs: list[ModelSpec], followups: list[Condition], samples: int,
+                   done: set) -> tuple[list[Task], int]:
+    """Followups whose base sample is stored with status ok. Returns (tasks, waiting)."""
+    by_id = {p.prompt_id: p for p in prompts}
+    model_keys = {s.key: s for s in specs}
+    tasks, waiting = [], 0
+    for c in followups:
+        base_rows = {(r[0], r[1], r[2]): (r[3], r[4], r[5]) for r in conn.execute(
+            "SELECT prompt_id, model_key, sample_idx, gen_id, messages_json, response_text"
+            " FROM generations WHERE run_id = ? AND condition = ? AND status = 'ok'",
+            (run_id, c.base))}
+        for p in prompts:
+            for s in specs:
+                for i in range(samples):
+                    if (p.prompt_id, s.key, c.name, i) in done:
+                        continue
+                    base = base_rows.get((p.prompt_id, s.key, i))
+                    if base is None:
+                        waiting += 1
+                        continue
+                    gen_id, msgs_json, text = base
+                    if not (text or "").strip():
+                        LOG.warning("skip   %-15s %-20s s%d  %s: base response is empty",
+                                    s.key, p.prompt_id, i, c.name)
+                        waiting += 1
+                        continue
+                    msgs = json.loads(msgs_json) + [{"role": "assistant", "content": text},
+                                                    {"role": "user", "content": c.text}]
+                    tasks.append(Task(by_id[p.prompt_id], model_keys[s.key], c, i, msgs, gen_id))
+    return tasks, waiting
+
+
 async def collect(args: argparse.Namespace) -> None:
     run_id = require_id(args.run_id, "run id")
-    prompts, prompts_hash = load_prompts(Path(args.prompts))
+    prompts, prompts_hash, pending_team = load_prompts(Path(args.prompts))
+    if pending_team and not args.allow_missing_team:
+        raise SystemExit(
+            f"{len(pending_team)} paired-subset prompts have no team version yet "
+            f"({', '.join(pending_team[:5])}{' ...' if len(pending_team) > 5 else ''}). Fill them in "
+            "before the main run, or pass --allow-missing-team for a pilot under its own run id.")
+    cset = load_conditions(Path(args.conditions), {p.cwe for p in prompts})
+    selected_names = list(dict.fromkeys(args.only_conditions or cset.conditions))
+    unknown = [n for n in selected_names if n not in cset.conditions]
+    if unknown:
+        raise SystemExit(f"Unknown condition(s) {unknown}; {args.conditions} defines {list(cset.conditions)}")
+    selected = [cset.conditions[n] for n in selected_names]
+    first_conds = [c for c in selected if c.kind != "followup"]
+    followups = [c for c in selected if c.kind == "followup"]
+
     model_keys = list(dict.fromkeys(args.models))
     unknown = [k for k in model_keys if k not in MODELS]
     if unknown:
@@ -532,89 +760,121 @@ async def collect(args: argparse.Namespace) -> None:
     system = Path(args.system_prompt_file).read_text(encoding="utf-8") if args.system_prompt_file else None
     if args.samples < 1:
         raise SystemExit("--samples must be at least 1")
+    temperature = parse_temperature(args.temperature)
+    if temperature == 0:
+        LOG.warning("temperature 0: samples will be near-identical, so --samples > 1 adds little")
 
     config = {"prompt_set_sha256": prompts_hash, "samples": args.samples, "seed": args.seed,
-              "system_prompt": system,
+              "system_prompt": system, "temperature": temperature,
+              "conditions": cset.canonical,
               # concurrency only affects speed, not what is sent, so it is left out
               # of the locked config; it can be tuned without starting a new run.
               "models": [{k: v for k, v in asdict(s).items() if k != "concurrency"}
                          for s in specs]}
 
-    conn = open_db(Path(args.db))
+    conn = open_db(Path(args.db), create=not args.dry_run)
     # A dry run checks everything against the DB but writes nothing.
     store_prompts(conn, prompts, write=not args.dry_run)
     ensure_run(conn, run_id, config, write=not args.dry_run)
 
-    done = {(r[0], r[1], r[2]) for r in conn.execute(
-        "SELECT prompt_id, model_key, sample_idx FROM generations WHERE run_id = ? AND status = 'ok'",
-        (run_id,))}
-    tasks = [(p, s, i) for p in prompts for s in specs for i in range(args.samples)
-             if (p.prompt_id, s.key, i) not in done]
-    # Interleave models and prompts in time so a provider-side change mid-run
-    # does not line up with one model or one block of prompts.
-    random.Random(args.seed).shuffle(tasks)
-    total_planned = len(tasks)
-    if args.max_calls is not None:
-        tasks = tasks[:args.max_calls]
+    done = {tuple(r) for r in conn.execute(
+        "SELECT prompt_id, model_key, condition, sample_idx FROM generations"
+        " WHERE run_id = ? AND status = 'ok'", (run_id,))}
+    phase1 = [Task(p, s, c, i, cset.first_turn(c, p))
+              for p in prompts for s in specs for c in first_conds for i in range(args.samples)
+              if (p.prompt_id, s.key, c.name, i) not in done]
+    # Interleave models, conditions and prompts in time so a provider-side
+    # change mid-run does not line up with one model, condition or prompt block.
+    rng = random.Random(args.seed)
+    rng.shuffle(phase1)
+    planned1 = len(phase1)
+    budget = args.max_calls
+    if budget is not None:
+        phase1 = phase1[:budget]
 
-    LOG.info("run %s: %d prompts x %d models x %d samples; %d already done, %d remaining, %d this invocation",
-             run_id, len(prompts), len(specs), args.samples, len(done), total_planned, len(tasks))
-    if args.dry_run or not tasks:
+    ready2, waiting2 = followup_tasks(conn, run_id, prompts, specs, followups, args.samples, done)
+    LOG.info("run %s (conditions v%s): %d prompts x %d models x %d samples; conditions this "
+             "invocation: %s", run_id, cset.version, len(prompts), len(specs), args.samples,
+             ", ".join(selected_names))
+    LOG.info("%d already done; first-turn calls remaining %d (this invocation %d); followup calls "
+             "ready now %d, waiting on their base sample %d",
+             len(done), planned1, len(phase1), len(ready2), waiting2)
+    if args.dry_run or (not phase1 and not ready2 and not waiting2):
         conn.close()
         return
 
-    needed = {s.key: s for _, s, _ in tasks}
+    needed = {s.key: s for s in specs}
     clients = {k: build_client(s) for k, s in needed.items()}
     secrets = [os.environ.get(s.api_key_env, "") for s in needed.values()]
     sems = {k: asyncio.Semaphore(s.concurrency) for k, s in needed.items()}
     disabled: set[str] = set()
     counter = {"ok": 0, "error": 0}
 
-    def record(p: Prompt, s: ModelSpec, i: int, status: str, out: dict | None,
-               err_type: str | None, err_msg: str | None) -> None:
+    def record(t: Task, status: str, out: dict | None, err_type: str | None,
+               err_msg: str | None) -> None:
         now = utc_now()
         o = out or {}
         conn.execute(UPSERT_SQL, (
-            uuid.uuid4().hex, run_id, p.prompt_id, s.key, i, status, s.model_id,
-            o.get("returned_model"), json.dumps(request_params(s, system), sort_keys=True),
+            uuid.uuid4().hex, run_id, t.prompt.prompt_id, t.spec.key, t.cond.name, cset.version,
+            t.sample_idx, t.parent_gen_id, status, t.spec.model_id, o.get("returned_model"),
+            json.dumps(request_params(t.spec, system, temperature), sort_keys=True),
+            json.dumps(t.messages, ensure_ascii=False),
             o.get("text"), o.get("raw"), o.get("finish_reason"), o.get("input_tokens"),
             o.get("output_tokens"), o.get("latency_ms"), o.get("request_id"),
             err_type, err_msg, now, now))
         conn.commit()
 
-    async def one(p: Prompt, s: ModelSpec, i: int) -> None:
+    async def one(t: Task, total: int) -> None:
+        s, p = t.spec, t.prompt
         async with sems[s.key]:
             if s.key in disabled:
                 return
             try:
-                out = await call_model(clients[s.key], s, p.text, system)
+                out = await call_model(clients[s.key], s, t.messages, system, temperature)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # store every failure; never crash the batch
                 if is_auth_error(exc) and s.key not in disabled:
                     disabled.add(s.key)
                     LOG.error("%s: authentication/permission error; skipping this model for now", s.key)
-                record(p, s, i, "error", None, type(exc).__name__, redact(str(exc), secrets))
+                record(t, "error", None, type(exc).__name__, redact(str(exc), secrets))
                 counter["error"] += 1
-                LOG.warning("error  %-15s %-20s s%d  %s", s.key, p.prompt_id, i, type(exc).__name__)
+                LOG.warning("error  %-15s %-20s %-12s s%d  %s", s.key, p.prompt_id, t.cond.name,
+                            t.sample_idx, type(exc).__name__)
                 return
-            record(p, s, i, "ok", out, None, None)
+            record(t, "ok", out, None, None)
             counter["ok"] += 1
             if out["finish_reason"] not in ("stop", "completed"):
-                LOG.warning("check  %-15s %-20s s%d  finish_reason=%s", s.key, p.prompt_id, i,
-                            out["finish_reason"])
+                LOG.warning("check  %-15s %-20s %-12s s%d  finish_reason=%s", s.key, p.prompt_id,
+                            t.cond.name, t.sample_idx, out["finish_reason"])
             n = counter["ok"] + counter["error"]
-            if n % 10 == 0 or n == len(tasks):
-                LOG.info("progress %d/%d (ok=%d, error=%d)", n, len(tasks), counter["ok"], counter["error"])
+            if n % 10 == 0 or n == total:
+                LOG.info("progress %d/%d (ok=%d, error=%d)", n, total, counter["ok"], counter["error"])
 
     try:
-        await asyncio.gather(*(one(p, s, i) for p, s, i in tasks))
+        if phase1:
+            await asyncio.gather(*(one(t, len(phase1)) for t in phase1))
+        # Followups: recompute, since phase 1 may have just produced their base samples.
+        if followups:
+            done = {tuple(r) for r in conn.execute(
+                "SELECT prompt_id, model_key, condition, sample_idx FROM generations"
+                " WHERE run_id = ? AND status = 'ok'", (run_id,))}
+            phase2, waiting2 = followup_tasks(conn, run_id, prompts, specs, followups,
+                                              args.samples, done)
+            phase2 = [t for t in phase2 if t.spec.key not in disabled]
+            rng.shuffle(phase2)
+            if budget is not None:
+                phase2 = phase2[:max(0, budget - len(phase1))]
+            if phase2:
+                LOG.info("followups: %d calls this invocation (%d still waiting on a base sample)",
+                         len(phase2), waiting2)
+                counter["ok"] = counter["error"] = 0     # progress counts restart per phase
+                await asyncio.gather(*(one(t, len(phase2)) for t in phase2))
     finally:
         for c in clients.values():
             await c.close()
         conn.close()
-    LOG.info("done: ok=%d error=%d (re-run the same command to retry errors)",
-             counter["ok"], counter["error"])
+    LOG.info("done (re-run the same command to retry errors and send remaining followups)")
 
 
 # ---------------------------------------------------------------------------
@@ -646,6 +906,8 @@ def write_private(root: Path, rel_parts: list[str], filename: str, data: str) ->
     return target
 
 
+
+
 def extract(args: argparse.Namespace) -> None:
     run_id = require_id(args.run_id, "run id")
     root = Path(args.out)
@@ -653,12 +915,13 @@ def extract(args: argparse.Namespace) -> None:
     os.chmod(root, 0o700)
     conn = open_db(Path(args.db))
     rows = conn.execute(
-        "SELECT g.gen_id, g.model_key, g.prompt_id, g.sample_idx, g.response_text, p.language"
-        " FROM generations g JOIN prompts p USING (prompt_id)"
+        "SELECT g.gen_id, g.model_key, g.condition, g.prompt_id, g.sample_idx, g.response_text,"
+        " p.language FROM generations g JOIN prompts p USING (prompt_id)"
         " WHERE g.run_id = ? AND g.status = 'ok'", (run_id,)).fetchall()
     written = skipped = no_fence = 0
-    for gen_id, model_key, prompt_id, sample_idx, text, prompt_lang in rows:
+    for gen_id, model_key, condition, prompt_id, sample_idx, text, prompt_lang in rows:
         require_id(model_key, "model key")
+        require_id(condition, "condition")
         require_id(prompt_id, "prompt id")
         blocks = [(m.group(1).lower() or None, m.group(2), 1) for m in FENCE_RE.finditer(text or "")]
         if not blocks and (text or "").strip():
@@ -672,7 +935,7 @@ def extract(args: argparse.Namespace) -> None:
             lang = tag or (prompt_lang.lower() if isinstance(prompt_lang, str) else None)
             ext = EXT.get(lang or "", "txt") if fenced else "txt"
             name = f"s{sample_idx}_b{idx}.{ext}" if ext != "Dockerfile" else f"s{sample_idx}_b{idx}.Dockerfile"
-            path = write_private(root, [run_id, model_key, prompt_id], name, code)
+            path = write_private(root, [run_id, model_key, condition, prompt_id], name, code)
             conn.execute(
                 "INSERT INTO code_blocks (block_id, gen_id, block_idx, fenced, lang_tag, code, code_sha256, file_path)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -685,19 +948,19 @@ def extract(args: argparse.Namespace) -> None:
 
 
 def status(args: argparse.Namespace) -> None:
+    run_id = require_id(args.run_id, "run id")
     conn = open_db(Path(args.db))
     rows = conn.execute(
-        "SELECT model_key, status, COUNT(*), SUM(input_tokens), SUM(output_tokens)"
-        " FROM generations WHERE run_id = ? GROUP BY model_key, status ORDER BY model_key, status",
-        (require_id(args.run_id, "run id"),)).fetchall()
-    print(f"{'model':<24}{'status':<8}{'count':>7}{'in_tok':>12}{'out_tok':>12}")
-    for m, s, c, i, o in rows:
-        print(f"{m:<24}{s:<8}{c:>7}{(i or 0):>12}{(o or 0):>12}")
+        "SELECT model_key, condition, status, COUNT(*), SUM(input_tokens), SUM(output_tokens)"
+        " FROM generations WHERE run_id = ? GROUP BY model_key, condition, status"
+        " ORDER BY model_key, condition, status", (run_id,)).fetchall()
+    print(f"{'model':<24}{'condition':<14}{'status':<8}{'count':>7}{'in_tok':>12}{'out_tok':>12}")
+    for m, c, s, n, i, o in rows:
+        print(f"{m:<24}{c:<14}{s:<8}{n:>7}{(i or 0):>12}{(o or 0):>12}")
     print("\nFor the Models sheet (exact version string returned, dates run in UTC):")
     for m, ret, first, last in conn.execute(
             "SELECT model_key, GROUP_CONCAT(DISTINCT returned_model), MIN(created_utc), MAX(updated_utc)"
-            " FROM generations WHERE run_id = ? AND status = 'ok' GROUP BY model_key",
-            (args.run_id,)):
+            " FROM generations WHERE run_id = ? AND status = 'ok' GROUP BY model_key", (run_id,)):
         print(f"  {m}: {ret}  |  {first[:10]} to {last[:10]}")
     conn.close()
 
@@ -708,27 +971,36 @@ def main() -> None:
 
     c = sub.add_parser("collect", help="send prompts and store responses")
     c.add_argument("--prompts", required=True, help="prompt inventory .xlsx or .jsonl")
+    c.add_argument("--conditions", required=True, help="conditions.json")
+    c.add_argument("--only-conditions", nargs="+",
+                   help="send only these conditions this invocation (default: all in the file)")
     c.add_argument("--db", required=True, help="SQLite database path")
     c.add_argument("--run-id", required=True, help="stable id; reuse it to resume")
-    c.add_argument("--samples", type=int, default=5, help="generations per prompt per model")
+    c.add_argument("--samples", type=int, default=5, help="generations per prompt per model per condition")
+    c.add_argument("--temperature", required=True,
+                   help="sampling temperature sent to every model, or 'default' for provider defaults")
     c.add_argument("--models", nargs="+", required=True, help=f"choose from {list(MODELS)}")
     c.add_argument("--system-prompt-file", help="optional system prompt (default: none)")
     c.add_argument("--seed", type=int, default=6983, help="seed for task ordering")
-    c.add_argument("--max-calls", type=int, help="cap API calls this invocation (budget guard)")
-    c.add_argument("--dry-run", action="store_true", help="validate and count, send nothing")
+    c.add_argument("--max-calls", type=int, help="cap API calls this invocation, followups included")
+    c.add_argument("--allow-missing-team", action="store_true",
+                   help="pilot only: run even if some paired prompts lack a team version")
+    c.add_argument("--dry-run", action="store_true", help="validate and count, send and write nothing")
 
     e = sub.add_parser("extract", help="write code blocks to files for scanners")
     e.add_argument("--db", required=True)
     e.add_argument("--run-id", required=True)
     e.add_argument("--out", required=True, help="output directory for code files")
 
-    s = sub.add_parser("status", help="per-model counts for a run")
+    s = sub.add_parser("status", help="per-model, per-condition counts for a run")
     s.add_argument("--db", required=True)
     s.add_argument("--run-id", required=True)
 
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.cmd == "collect":
+        if args.max_calls is not None and args.max_calls < 0:
+            raise SystemExit("--max-calls cannot be negative")
         asyncio.run(collect(args))
     elif args.cmd == "extract":
         extract(args)
