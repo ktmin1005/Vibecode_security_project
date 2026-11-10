@@ -1,0 +1,12 @@
+# Data and outputs: never commit
+*.db
+*.db-wal
+*.db-shm
+code_out/
+
+# Secrets
+.env
+
+# Python clutter
+__pycache__/
+.venv/
