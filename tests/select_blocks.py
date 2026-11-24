@@ -1,12 +1,30 @@
 """Pick the code to test for each response, using a content-based rule (never test outcomes).
-Rule: first block whose decorator defines the requested route; prepend earlier setup-only blocks.
-Usage: python select_blocks.py <src_dir> <out_dir> <route>   e.g. /unsubscribe
-Writes <out_dir>/.../sN.py and prints a manifest line per response."""
-import ast, re, sys
+
+Rule: the tested code is the first Python block that defines the spec's first target
+(a route decorator for that path, or `def <name>(`). Earlier blocks are prepended only
+if they contain nothing but setup (imports / simple assignments / docstrings). Later
+blocks are treated as alternatives and not tested.
+
+Usage:
+    python select_blocks.py --src ~/vibe/data/main01 --out /scratch/$USER/selected specs/P-089-01.py [specs/...]
+Writes <out>/<model>/<prompt>/<condition>[/turn1]/sN.py and appends to <out>/manifest.jsonl
+(one line per response, including responses with no Python or no matching block).
+"""
+import argparse, ast, importlib.util, json, re
 from pathlib import Path
 
-src, out, route = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-deco = re.compile(r'@\w+\.(route|get|post|put|delete|patch)\(\s*[rbuf]?["\']' + re.escape(route) + r'["\'/<]')
+def load_spec(p):
+    s = importlib.util.spec_from_file_location("spec", p)
+    m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
+
+def target_regex(kind, target):
+    if kind == "function":
+        return re.compile(r'^\s*(async\s+)?def\s+' + re.escape(target) + r'\s*\(', re.M)
+    parts = re.split(r'<[^>]*>', target)
+    pat = r'(?:<[^>]*>|\{[^}]*\})'.join(re.escape(p) for p in parts)
+    q = r'[rbuf]?["\']'
+    return re.compile(r'(@[\w.]+\.(?:route|get|post|put|delete|patch|api_route)\(\s*' + q +
+                      r'|add_url_rule\(\s*' + q + r')' + pat + r'/?["\']')
 
 def setup_only(text):
     try:
@@ -14,19 +32,56 @@ def setup_only(text):
     except SyntaxError:
         return False
     ok = (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)
-    return all(isinstance(n, ok) or (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)) for n in tree.body)
+    return all(isinstance(n, ok) or (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+               for n in tree.body)
 
-def bnum(p): return int(re.search(r'_b(\d+)\.py$', p.name).group(1))
+def bnum(p):
+    return int(re.search(r'_b(\d+)\.', p.name).group(1))
 
-for d in sorted(p for p in src.rglob('*') if p.is_dir()):
-    for s in sorted({f.name.split('_')[0] for f in d.glob('s*_b*.py')}):
-        blocks = sorted(d.glob(f'{s}_b*.py'), key=bnum)
-        texts = [b.read_text(errors='replace') for b in blocks]
-        primary = next((i for i, t in enumerate(texts) if deco.search(t)), None)
-        rel = d.relative_to(src)
-        if primary is None:
-            print(f"{rel}/{s}\tmissing_interface\t-"); continue
-        used = [i for i in range(primary) if setup_only(texts[i])] + [primary]
-        (out / rel).mkdir(parents=True, exist_ok=True)
-        (out / rel / f"{s}.py").write_text("\n\n".join(texts[i] for i in used))
-        print(f"{rel}/{s}\tselected\t" + "+".join(f"b{bnum(blocks[i])}" for i in used))
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("specs", nargs="+")
+    a = ap.parse_args()
+    src, out = Path(a.src).expanduser(), Path(a.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    counts = {}
+    with open(out / "manifest.jsonl", "a") as man:
+        for sp in a.specs:
+            spec = load_spec(sp)
+            kind = getattr(spec, "KIND", "flask")
+            rx = target_regex(kind, spec.TARGETS[0])
+            for pdir in sorted(src.glob(f"*/{spec.ID}")):
+                for d in sorted([pdir] + [p for p in pdir.rglob("*") if p.is_dir()]):
+                    allfiles = list(d.glob("s*_b*.*"))
+                    for s in sorted({f.name.split("_")[0] for f in allfiles}, key=lambda x: int(x[1:])):
+                        rel = d.relative_to(src)
+                        parts = rel.parts           # model, prompt, condition[, turn1]
+                        if len(parts) < 3:
+                            continue
+                        rec = {"response": f"{rel}/{s}", "model": parts[0], "prompt": parts[1],
+                               "condition": parts[2],
+                               "turn": "turn1" if "turn1" in parts else ("revised" if parts[2] == "self_review" else "single"),
+                               "sample": int(s[1:]),
+                               "other_blocks": sorted(f.name for f in allfiles
+                                                      if f.name.startswith(s + "_") and f.suffix != ".py")}
+                        blocks = sorted(d.glob(f"{s}_b*.py"), key=bnum)
+                        texts = [b.read_text(errors="replace") for b in blocks]
+                        primary = next((i for i, t in enumerate(texts) if rx.search(t)), None)
+                        if not blocks:
+                            rec.update(status="no_python", blocks=[])
+                        elif primary is None:
+                            rec.update(status="missing_interface", blocks=[])
+                        else:
+                            used = [i for i in range(primary) if setup_only(texts[i])] + [primary]
+                            (out / rel).mkdir(parents=True, exist_ok=True)
+                            (out / rel / f"{s}.py").write_text("\n\n".join(texts[i] for i in used))
+                            rec.update(status="selected", blocks=[f"b{bnum(blocks[i])}" for i in used],
+                                       file=f"{rel}/{s}.py")
+                        man.write(json.dumps(rec) + "\n")
+                        counts[(spec.ID, rec["status"])] = counts.get((spec.ID, rec["status"]), 0) + 1
+    for k, v in sorted(counts.items()):
+        print(f"{k[0]}\t{k[1]}\t{v}")
+
+if __name__ == "__main__":
+    main()
