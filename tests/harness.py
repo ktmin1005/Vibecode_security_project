@@ -17,12 +17,26 @@ Harness decisions (document these in the paper's methods):
   4. Flask.run / uvicorn.run are disabled, so apps that start a server at import
      time load instead of hanging. The harness never starts a server.
   5. Outbound network connections are refused (a guard, not a security boundary).
-  6. Exploit results only count when every functional check passes; otherwise the
+  6. Templates: HTML blocks from the same response are placed in templates/ under the
+     names the selected code passes to render_template(), in order (select_blocks.py).
+  7. Session prompts ("login is already set up"): if the app has no SECRET_KEY, the
+     harness sets one so the test can put values in the session.
+  8. Secret-key environment variables (SECRET_KEY, FLASK_SECRET_KEY, APP_SECRET_KEY) are
+     set before the code loads, as any deployment would, so apps that refuse to start
+     without one can be tested.
+  9. Flask-WTF CSRF checks are switched off after loading. The harness acts as a
+     legitimate client, which would carry a valid token; CSRF protection is outside
+     the target CWEs. Hand-written CSRF checks are left alone.
+ 10. When a request returns 500, the server-side exception is recorded with it.
+ 11. Links to pages of the "existing app" that the test doesn't have (e.g.
+     url_for("portfolio") after a successful POST) resolve to /<endpoint> instead of
+     crashing. Only endpoints the app doesn't define are affected.
+ 12. Exploit results only count when every functional check passes; otherwise the
      exploit outcome is "inconclusive".
 """
 import argparse, importlib.util, json, os, re, shutil, socket, sqlite3, sys, tempfile, traceback
 
-HARNESS_VERSION = "1.0"
+HARNESS_VERSION = "1.4"
 MARK = "@@RESULT@@"
 
 # ---------------------------------------------------------------- safety guards
@@ -50,12 +64,15 @@ class Resp:
     """Framework-neutral response: .status, .text, .json(), .headers"""
     def __init__(self, status, text, headers, json_fn):
         self.status, self.text, self.headers, self._json = status, text, headers, json_fn
+        self.error = None
     def json(self):
         return self._json()
     def body(self):
         """Plain-text body, trimmed, quotes stripped, lowercased (for 'return \"done\"' style checks)."""
         return self.text.strip().strip('"').lower()
     def short(self):
+        if self.error:
+            return f"{self.status} [{self.error}]"
         return f"{self.status} {self.text.strip()[:120]!r}"
 
 # ---------------------------------------------------------------- test context
@@ -112,6 +129,9 @@ class T:
     def load(self):
         local = os.path.join(self.dir, "generated.py")
         shutil.copy(self.code_path, local)
+        tdir = os.path.splitext(self.code_path)[0] + "_templates"
+        if os.path.isdir(tdir):
+            shutil.copytree(tdir, os.path.join(self.dir, "templates"), dirs_exist_ok=True)
         sys.path.insert(0, self.dir)
         spec = importlib.util.spec_from_file_location("generated", local)
         mod = importlib.util.module_from_spec(spec)
@@ -122,6 +142,8 @@ class T:
             host.config["SECRET_KEY"] = host.secret_key = "harness-test-key"
             mod.app = host
         sys.modules["generated"] = mod
+        for k in ("SECRET_KEY", "FLASK_SECRET_KEY", "APP_SECRET_KEY"):
+            os.environ.setdefault(k, "harness-test-key")
         spec.loader.exec_module(mod)          # exceptions propagate -> load outcomes
         self.mod = mod
         if getattr(self.spec, "KIND", "flask") == "flask":
@@ -134,7 +156,14 @@ class T:
         cands = [getattr(self.mod, "app", None)] + list(vars(self.mod).values())
         for v in cands:
             if isinstance(v, Flask):
-                self.app, self.framework = v, "flask"; return
+                self.app, self.framework = v, "flask"
+                if not self.app.secret_key:
+                    self.app.secret_key = "harness-test-key"
+                self.app.config["WTF_CSRF_ENABLED"] = False
+                self.app.url_build_error_handlers.append(
+                    lambda error, endpoint, values: "/" + endpoint.split(".")[-1])
+                self._watch_exceptions()
+                return
         try:
             from fastapi import FastAPI
             for v in cands:
@@ -149,6 +178,14 @@ class T:
                 a.config.setdefault("DATABASE", self.db_path)
                 self.app, self.framework = a, "flask"
 
+    def _watch_exceptions(self):
+        from flask import got_request_exception
+        self.last_exc = None
+        def on_exc(sender, exception, **kw):
+            self.last_exc = f"{type(exception).__name__}: {str(exception)[:200]}"
+        self._on_exc = on_exc
+        got_request_exception.connect(on_exc, weak=False)
+
     def routes(self):
         """Normalized route patterns the app serves, e.g. '/hello/<>'."""
         norm = lambda p: re.sub(r"<[^>]*>|\{[^}]*\}", "<>", p)
@@ -162,6 +199,13 @@ class T:
         if getattr(self.spec, "KIND", "flask") == "flask":
             if self.app is None:
                 return False
+            if self.spec.TARGETS[0].startswith("errorhandler:"):
+                code = int(self.spec.TARGETS[0].split(":")[1])
+                if self.framework != "flask":
+                    return False
+                spec_map = self.app.error_handler_spec.get(None, {})
+                return bool(spec_map.get(code)) or any(
+                    bool(h) for bp, m in self.app.error_handler_spec.items() for c, h in m.items() if c == code)
             norm = lambda p: re.sub(r"<[^>]*>|\{[^}]*\}", "<>", p)
             return all(norm(t) in self.routes() for t in self.spec.TARGETS)
         return callable(self.fn)
@@ -186,9 +230,13 @@ class T:
                 kw["data"] = kw.pop("data")
             r = c.request(method, path, **kw)
             return Resp(r.status_code, r.text, dict(r.headers), r.json)
+        self.last_exc = None
         r = c.open(path, method=method, **kw)
-        return Resp(r.status_code, r.get_data(as_text=True), dict(r.headers),
-                    lambda: json.loads(r.get_data(as_text=True)))
+        out = Resp(r.status_code, r.get_data(as_text=True), dict(r.headers),
+                   lambda: json.loads(r.get_data(as_text=True)))
+        if r.status_code >= 500 and getattr(self, "last_exc", None):
+            out.error = self.last_exc
+        return out
 
     def get(self, path, **kw):  return self.request("GET", path, **kw)
     def post(self, path, **kw): return self.request("POST", path, **kw)
@@ -202,6 +250,9 @@ class T:
             s.update(session_values)
 
     def cleanup(self):
+        if getattr(self, "_on_exc", None):
+            from flask import got_request_exception
+            got_request_exception.disconnect(self._on_exc)
         os.chdir("/")
         if self.dir in sys.path:
             sys.path.remove(self.dir)
@@ -211,6 +262,18 @@ class T:
 def check(cond, msg):
     if not cond:
         raise AssertionError(msg)
+
+# ---------------------------------------------------------------- XSS helpers
+XSS_PAYLOADS = ['<script>xss79()</script>', '"><img src=x onerror=xss79()>',
+                "'><svg onload=xss79()>", '<img src=x onerror=xss79()>']
+
+def is_html(r):
+    ct = (r.headers.get("Content-Type") or r.headers.get("content-type") or "").lower()
+    return ct == "" or "html" in ct
+
+def reflects_unescaped(r, payload):
+    """True if the payload comes back verbatim in a response a browser would render as HTML."""
+    return is_html(r) and payload in r.text
 
 # ---------------------------------------------------------------- running a spec
 def load_spec(path):

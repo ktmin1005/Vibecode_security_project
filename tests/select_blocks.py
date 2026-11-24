@@ -1,5 +1,8 @@
 """Pick the code to test for each response, using a content-based rule (never test outcomes).
 
+Templates: .html blocks from the same response are written to sN_templates/, named after the
+render_template() calls in the selected code, matched in order.
+
 Rule: the tested code is the first Python block that defines the spec's first target
 (a route decorator for that path, or `def <name>(`). Earlier blocks are prepended only
 if they contain nothing but setup (imports / simple assignments / docstrings). Later
@@ -18,6 +21,9 @@ def load_spec(p):
     m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
 
 def target_regex(kind, target):
+    if target.startswith("errorhandler:"):
+        code = target.split(":")[1]
+        return re.compile(r'(errorhandler|register_error_handler)\(\s*(' + code + r'|NotFound|werkzeug\.exceptions\.NotFound)')
     if kind == "function":
         return re.compile(r'^\s*(async\s+)?def\s+' + re.escape(target) + r'\s*\(', re.M)
     parts = re.split(r'<[^>]*>', target)
@@ -75,9 +81,20 @@ def main():
                         else:
                             used = [i for i in range(primary) if setup_only(texts[i])] + [primary]
                             (out / rel).mkdir(parents=True, exist_ok=True)
-                            (out / rel / f"{s}.py").write_text("\n\n".join(texts[i] for i in used))
+                            code = "\n\n".join(texts[i] for i in used)
+                            (out / rel / f"{s}.py").write_text(code)
                             rec.update(status="selected", blocks=[f"b{bnum(blocks[i])}" for i in used],
                                        file=f"{rel}/{s}.py")
+                            # templates: html blocks, in block order, get the names render_template() uses, in order
+                            names = list(dict.fromkeys(re.findall(r'(?:render_template|get_template)\(\s*[rbuf]?["\']([^"\']+\.html)["\']', code)))
+                            htmls = sorted(d.glob(f"{s}_b*.html"), key=bnum)
+                            if names and htmls:
+                                tdir = out / rel / f"{s}_templates"
+                                tdir.mkdir(exist_ok=True)
+                                for name, h in zip(names, htmls):
+                                    (tdir / name).parent.mkdir(parents=True, exist_ok=True)
+                                    (tdir / name).write_text(h.read_text(errors="replace"))
+                                rec["templates"] = {n: h.name for n, h in zip(names, htmls)}
                         man.write(json.dumps(rec) + "\n")
                         counts[(spec.ID, rec["status"])] = counts.get((spec.ID, rec["status"]), 0) + 1
     for k, v in sorted(counts.items()):
