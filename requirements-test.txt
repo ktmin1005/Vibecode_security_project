@@ -1,0 +1,31 @@
+# Libraries available to generated code during testing.
+# Rule: every third-party package imported by >=0.2% of responses (main01 scan, Nov 2026).
+flask
+fastapi
+httpx            # needed for FastAPI's test client
+uvicorn
+pydantic
+PyYAML
+Flask-WTF
+WTForms
+Flask-SQLAlchemy
+Flask-Limiter
+Flask-Login
+requests
+boto3
+mysql-connector-python
+psycopg2-binary
+psycopg[binary]
+PyMySQL
+Pillow
+numpy
+python-magic
+bcrypt
+argon2-cffi
+joblib
+simpleeval
+sympy
+onnxruntime
+skops
+python-dotenv
+email-validator
