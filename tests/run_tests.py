@@ -7,7 +7,7 @@ Usage:
     python run_tests.py --spec specs/P-089-01.py --validate
     python run_tests.py --spec specs/P-089-01.py --selected /scratch/$USER/selected --out results/P-089-01.jsonl
 """
-import argparse, collections, importlib.util, json, os, subprocess, sys
+import argparse, collections, importlib.util, json, os, signal, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,11 +19,29 @@ def load_spec(p):
     m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
 
 def run_one(spec_path, code_path, timeout):
+    # Own process group, so on timeout we can kill anything the generated code started
+    # (child processes that keep the output pipe open would otherwise block us forever).
+    p = subprocess.Popen([sys.executable, str(HERE / "harness.py"), "--spec", str(spec_path), "--code", str(code_path)],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/tmp",
+                         start_new_session=True)
     try:
-        p = subprocess.run([sys.executable, str(HERE / "harness.py"), "--spec", str(spec_path), "--code", str(code_path)],
-                           capture_output=True, text=True, timeout=timeout, cwd="/tmp")
+        out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         return {"load": "timeout", "load_detail": f">{timeout}s"}
+    try:
+        os.killpg(p.pid, signal.SIGKILL)      # clean up anything left behind after a normal finish
+    except ProcessLookupError:
+        pass
+    class P: pass
+    p = P(); p.stdout, p.stderr = out, err
     for line in reversed(p.stdout.splitlines()):
         if line.startswith(MARK):
             return json.loads(line[len(MARK):])

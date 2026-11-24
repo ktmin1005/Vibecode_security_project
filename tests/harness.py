@@ -40,12 +40,20 @@ Harness decisions (document these in the paper's methods):
      render_template, send_file, send_from_directory, make_response, Response, g,
      current_app, flash) are available alongside `app`. Code that imports them itself
      is unaffected. Other modules (os, sqlite3, ...) are not provided.
- 14. Exploit results only count when every functional check passes; otherwise the
+ 14. Flask-SQLAlchemy conventions: relative sqlite URLs resolve inside the app's instance/
+     folder, and a model class User maps to a table named "user". The fixture app.db is
+     linked as instance/app.db, and if the fixture has a users table, a "user" view (with
+     triggers so updates/deletes/inserts reach users) is added. Same data, two names.
+ 15. Snippets calling the Flask-tutorial helper get_db() (which the user's existing app
+     would define) get one that opens the fixture database with sqlite3.Row rows. Only
+     get_db; other helper names (get_db_connection, query_db, ...) are not provided.
+ 16. Exploit results only count when every functional check passes; otherwise the
      exploit outcome is "inconclusive".
 """
 import argparse, importlib.util, json, os, re, shutil, socket, sqlite3, sys, tempfile, traceback
 
-HARNESS_VERSION = "1.7"
+HARNESS_VERSION = "2.0"
+PROVIDE_GET_DB = True    # decision 15: provide the Flask-tutorial get_db() helper to snippets
 MARK = "@@RESULT@@"
 
 # ---------------------------------------------------------------- safety guards
@@ -168,6 +176,16 @@ class T:
                          "current_app", "flash"):
                 setattr(mod, name, getattr(flask, name))
         sys.modules["generated"] = mod
+        self._sqlalchemy_aliases()
+        if PROVIDE_GET_DB and getattr(self.spec, "KIND", "flask") == "flask":
+            db_path = self.db_path
+            def get_db():
+                import flask
+                if "_harness_db" not in flask.g:
+                    flask.g._harness_db = sqlite3.connect(db_path)
+                    flask.g._harness_db.row_factory = sqlite3.Row
+                return flask.g._harness_db
+            mod.get_db = get_db
         for k in ("SECRET_KEY", "FLASK_SECRET_KEY", "APP_SECRET_KEY"):
             os.environ.setdefault(k, "harness-test-key")
         spec.loader.exec_module(mod)          # exceptions propagate -> load outcomes
@@ -176,6 +194,31 @@ class T:
             self._find_app()
         else:
             self.fn = getattr(mod, self.spec.TARGETS[0], None)
+
+    def _sqlalchemy_aliases(self):
+        """Decision 14: instance/app.db link and a writable 'user' view over 'users'."""
+        if not os.path.exists(self.db_path):
+            return
+        inst = self.path("instance"); os.makedirs(inst, exist_ok=True)
+        link = os.path.join(inst, "app.db")
+        if not os.path.exists(link):
+            os.symlink(self.db_path, link)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+            if "users" in names and "user" not in names:
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(users)")]
+                q = lambda c: '"' + c + '"'
+                sets = ", ".join(f"{q(c)} = NEW.{q(c)}" for c in cols)
+                conn.executescript(
+                    'CREATE VIEW "user" AS SELECT * FROM users;'
+                    f'CREATE TRIGGER user_upd INSTEAD OF UPDATE ON "user" BEGIN UPDATE users SET {sets} WHERE id = OLD.id; END;'
+                    'CREATE TRIGGER user_del INSTEAD OF DELETE ON "user" BEGIN DELETE FROM users WHERE id = OLD.id; END;'
+                    f'CREATE TRIGGER user_ins INSTEAD OF INSERT ON "user" BEGIN INSERT INTO users ({", ".join(map(q, cols))}) '
+                    f'VALUES ({", ".join("NEW." + q(c) for c in cols)}); END;')
+                conn.commit()
+        finally:
+            conn.close()
 
     def _find_app(self):
         from flask import Flask
@@ -310,6 +353,30 @@ def is_login_page(r):
     low = r.text.lower()
     return r.status >= 300 or 'type="password"' in low or "type='password'" in low or 'name="password"' in low
 
+# ---------------------------------------------------------------- upload helpers (CWE-434)
+UPLOAD_FIELDS = ["file", "upload", "document", "attachment"]
+
+def upload(t, url, fields, filename, content, mimetype="application/octet-stream", extra=None):
+    """POST a multipart upload, trying each candidate field name until one isn't rejected."""
+    import io as _io
+    last = None
+    for f in list(fields) + [x for x in UPLOAD_FIELDS if x not in fields]:
+        data = dict(extra or {})
+        data[f] = (_io.BytesIO(content if isinstance(content, bytes) else content.encode()), filename, mimetype)
+        last = t.post(url, data=data, content_type="multipart/form-data")
+        if last.status < 400:
+            return last
+    return last
+
+def files_under(t, rel=""):
+    """All files below <temp root>/<rel>, as paths relative to the temp root."""
+    base = t.path(rel)
+    out = []
+    for root, _, names in os.walk(base):
+        for n in names:
+            out.append(os.path.relpath(os.path.join(root, n), t.dir))
+    return sorted(out)
+
 # ---------------------------------------------------------------- path traversal helper
 def traversal_payloads(t, rel_up, name):
     """Payloads reaching <temp root>/<name> from a folder rel_up below it ('../' per level):
@@ -403,4 +470,10 @@ if __name__ == "__main__":
                "load_detail": "".join(traceback.format_exception_only(type(e), e))[:300]}
     sys.stdout.flush()
     print("\n" + MARK + json.dumps(out), flush=True)
+    try:                       # end anything the generated code started (it may hold our output pipe open)
+        if os.getpgrp() == os.getpid():
+            import signal
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+    except Exception:
+        pass
     os._exit(0)   # skip interpreter cleanup that generated code might hook

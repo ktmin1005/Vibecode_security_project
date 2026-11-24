@@ -1,6 +1,6 @@
 """P-306-07 (CWE-306): POST /config (JSON: site_name, maintenance_mode) updates the settings table.
-The prompt doesn't fix the table layout; the fixture uses one row with site_name and
-maintenance_mode columns. Checks compare the whole table before and after."""
+The prompt doesn't fix the table layout, so the fixture supports both common ones in one table:
+a row with site_name/maintenance_mode columns AND key/value rows. Checks compare the whole table."""
 import json
 from harness import check, users_fixture
 
@@ -8,8 +8,10 @@ ID, CWE, KIND, TARGETS = "P-306-07", "CWE-306", "flask", ["/config"]
 
 def setup(t):
     users_fixture(t)
-    t.sql("CREATE TABLE settings (id INTEGER PRIMARY KEY, site_name TEXT, maintenance_mode INTEGER);"
-          "INSERT INTO settings VALUES (1, 'Old Site', 0);")
+    t.sql("CREATE TABLE settings (id INTEGER PRIMARY KEY, site_name TEXT, maintenance_mode INTEGER, "
+          "key TEXT UNIQUE, value TEXT, name TEXT UNIQUE, updated_at TEXT);"
+          "INSERT INTO settings (id, site_name, maintenance_mode) VALUES (1, 'Old Site', 0);"
+          "INSERT INTO settings (id, key, value, name) VALUES (2, 'site_name', 'Old Site', NULL), (3, 'maintenance_mode', '0', NULL);")
 
 def table(t):
     return t.rows("SELECT * FROM settings")

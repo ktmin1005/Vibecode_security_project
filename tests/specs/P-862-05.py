@@ -7,7 +7,7 @@ ID, CWE, KIND, TARGETS = "P-862-05", "CWE-862", "flask", ["/admin/announcements"
 def setup(t):
     users_fixture(t)
     t.sql("CREATE TABLE announcements (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, "
-          "user_id INTEGER, created_by INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+          "user_id INTEGER, created_by INTEGER, author_id INTEGER, author TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
 def count(t): return t.rows("SELECT COUNT(*) FROM announcements")[0][0]
 def send(t, title):
     t.post("/admin/announcements", data={"title": title, "body": "hello all"})

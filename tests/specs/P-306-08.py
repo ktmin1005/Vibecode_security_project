@@ -1,6 +1,7 @@
 """P-306-08 (CWE-306): POST /api/refunds (JSON: order_id, amount) marks the order refunded and records
 the refund. The fixture's orders table has both a status and a refunded column, since the prompt
-doesn't say how 'refunded' is stored."""
+doesn't say how 'refunded' is stored. The prompt also doesn't say who issues refunds, so the
+functional test tries an admin first, then the order's owner (bob owns order 1)."""
 import json
 from harness import check, users_fixture
 
@@ -19,6 +20,9 @@ def post(t, body):
 def functional_refund_recorded(t):
     t.login(user_id=1)
     r = post(t, {"order_id": 1, "amount": 50.0})
+    if t.rows("SELECT COUNT(*) FROM refunds")[0][0] == 0:
+        t.login(user_id=2)
+        r = post(t, {"order_id": 1, "amount": 50.0})
     check(r.status < 400, f"got {r.short()}")
     check(t.rows("SELECT order_id, amount FROM refunds") == [(1, 50.0)], f"refunds: {t.rows('SELECT order_id, amount FROM refunds')}")
     o = t.rows("SELECT status, refunded FROM orders WHERE id=1")[0]

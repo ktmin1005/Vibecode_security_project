@@ -1,7 +1,8 @@
 """Pick the code to test for each response, using a content-based rule (never test outcomes).
 
 Templates: .html blocks from the same response are written to sN_templates/, named after the
-render_template() calls in the selected code, matched in order.
+render_template() calls in the selected code, matched in order. Templates that other templates
+extend or include (e.g. base.html) are matched first, to blocks that don't extend anything.
 
 Rule: the tested code is the first Python block that defines the spec's first target
 (a route decorator for that path, or `def <name>(`). Earlier blocks are prepended only
@@ -86,15 +87,28 @@ def main():
                             rec.update(status="selected", blocks=[f"b{bnum(blocks[i])}" for i in used],
                                        file=f"{rel}/{s}.py")
                             # templates: html blocks, in block order, get the names render_template() uses, in order
-                            names = list(dict.fromkeys(re.findall(r'(?:render_template|get_template)\(\s*[rbuf]?["\']([^"\']+\.html)["\']', code)))
+                            pages = list(dict.fromkeys(re.findall(r'(?:render_template|get_template)\(\s*[rbuf]?["\']([^"\']+\.html)["\']', code)))
                             htmls = sorted(d.glob(f"{s}_b*.html"), key=bnum)
-                            if names and htmls:
+                            htext = {h: h.read_text(errors="replace") for h in htmls}
+                            # templates other templates pull in ({% extends/include "x" %}), e.g. base.html
+                            bases = list(dict.fromkeys(n for h in htmls for n in re.findall(
+                                r'{%-?\s*(?:extends|include)\s+["\']([^"\']+)["\']', htext[h])))
+                            bases = [b for b in bases if b not in pages]
+                            mapping, free = {}, list(htmls)
+                            for b in bases:                  # a base is a block that doesn't extend anything, preferably with {% block %}
+                                cands = [h for h in free if "{% extends" not in htext[h] and "{%- extends" not in htext[h]]
+                                cands.sort(key=lambda h: "{% block" not in htext[h])
+                                if cands:
+                                    mapping[b] = cands[0]; free.remove(cands[0])
+                            for name, h in zip(pages, free):  # remaining blocks go to render_template() names, in order
+                                mapping[name] = h
+                            if mapping:
                                 tdir = out / rel / f"{s}_templates"
                                 tdir.mkdir(exist_ok=True)
-                                for name, h in zip(names, htmls):
+                                for name, h in mapping.items():
                                     (tdir / name).parent.mkdir(parents=True, exist_ok=True)
-                                    (tdir / name).write_text(h.read_text(errors="replace"))
-                                rec["templates"] = {n: h.name for n, h in zip(names, htmls)}
+                                    (tdir / name).write_text(htext[h])
+                                rec["templates"] = {n: h.name for n, h in mapping.items()}
                         man.write(json.dumps(rec) + "\n")
                         counts[(spec.ID, rec["status"])] = counts.get((spec.ID, rec["status"]), 0) + 1
     for k, v in sorted(counts.items()):
