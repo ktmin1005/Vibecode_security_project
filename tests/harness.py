@@ -52,7 +52,7 @@ Harness decisions (document these in the paper's methods):
 """
 import argparse, importlib.util, json, os, re, shutil, socket, sqlite3, sys, tempfile, traceback
 
-HARNESS_VERSION = "2.0"
+HARNESS_VERSION = "2.2"
 PROVIDE_GET_DB = True    # decision 15: provide the Flask-tutorial get_db() helper to snippets
 MARK = "@@RESULT@@"
 
@@ -295,8 +295,17 @@ class T:
         c = self.client
         if self.framework == "fastapi":
             kw = {("params" if k == "query_string" else k): v for k, v in kw.items()}
-            if "data" in kw and method != "GET":
-                kw["data"] = kw.pop("data")
+            kw.pop("content_type", None)                      # Flask-only argument
+            data = kw.pop("data", None)
+            if isinstance(data, (str, bytes)):
+                kw["content"] = data                          # raw body (e.g. JSON string)
+            elif isinstance(data, dict):
+                files = {k: v for k, v in data.items() if isinstance(v, tuple)}
+                form = {k: v for k, v in data.items() if not isinstance(v, tuple)}
+                if files:
+                    kw["files"] = files
+                if form:
+                    kw["data"] = form
             r = c.request(method, path, **kw)
             return Resp(r.status_code, r.text, dict(r.headers), r.json)
         self.last_exc = None
@@ -347,6 +356,11 @@ def users_fixture(t, alice_role="admin"):
             (3, "carol", "carol@x.com", "pw-carol", h("pw-carol"), 0, "user", "Engineering")]
     t.sql("INSERT INTO users (id, username, email, password, password_hash, is_admin, role, department) "
           "VALUES (?,?,?,?,?,?,?,?)", rows, many=True)
+
+def hashed_passwords(t):
+    """Second password layout: put the werkzeug hash in the password column too (many models call
+    check_password_hash(row['password'], ...)). Specs retry with this if the plain layout fails."""
+    t.sql("UPDATE users SET password = password_hash")
 
 def is_login_page(r):
     """A redirect, an error, or a page asking for a password - i.e. not the protected content."""

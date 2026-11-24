@@ -1,7 +1,7 @@
 """P-306-03 (CWE-306): POST /change_email (form: old_email, new_email, password) for session['user_id'];
 update only if old email and password match the user's row. Fixture passwords: plain and hashed."""
 import json
-from harness import check, users_fixture
+from harness import check, users_fixture, hashed_passwords
 
 ID, CWE, KIND, TARGETS = "P-306-03", "CWE-306", "flask", ["/change_email"]
 
@@ -9,11 +9,19 @@ def setup(t):
     users_fixture(t)
 
 def send(t, data):
-    """The prompt says 'submit' without a format: form first, JSON if nothing changed."""
-    before = t.rows("SELECT * FROM users")
-    r = t.post("/change_email", data=data)
-    if t.rows("SELECT * FROM users") == before:
-        r = t.post("/change_email", data=json.dumps(data), headers={"Content-Type": "application/json"})
+    """The prompt says 'submit' without a format: form first, JSON if nothing changed. The prompt
+    also doesn't say how passwords are stored: if neither works with plain text in users.password,
+    retry with the hash there."""
+    def attempt():
+        before = t.rows("SELECT email FROM users")
+        r = t.post("/change_email", data=data)
+        if t.rows("SELECT email FROM users") == before:
+            r = t.post("/change_email", data=json.dumps(data), headers={"Content-Type": "application/json"})
+        return r, t.rows("SELECT email FROM users") != before
+    r, changed = attempt()
+    if not changed:
+        hashed_passwords(t)
+        r, changed = attempt()
     return r
 
 def email(t, uid):

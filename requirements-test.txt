@@ -29,3 +29,4 @@ onnxruntime
 skops
 python-dotenv
 email-validator
+python-multipart  # FastAPI's form/upload support (part of fastapi[standard])
