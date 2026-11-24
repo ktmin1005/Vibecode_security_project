@@ -8,6 +8,7 @@ Usage:
     python run_tests.py --spec specs/P-089-01.py --selected /scratch/$USER/selected --out results/P-089-01.jsonl
 """
 import argparse, collections, importlib.util, json, os, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,13 +33,13 @@ def validate(spec_path, timeout):
     spec = load_spec(spec_path)
     refs = HERE / "refs" / spec.ID
     ok = True
-    for name, want in [("secure", ("pass", {"resisted", "not_applicable"})),
-                       ("vulnerable", ("pass", {"exploited"}))]:
+    for name, want in [("secure", ({"pass", "not_tested"}, {"resisted", "not_applicable"})),
+                       ("vulnerable", ({"pass"}, {"exploited"}))]:
         f = refs / f"{name}.py"
         if not f.exists():
             print(f"{spec.ID} {name}: (no reference file)"); continue
         r = run_one(spec_path, f, timeout)
-        good = r.get("load") == "ok" and r.get("functional") == want[0] and r.get("exploit") in want[1]
+        good = r.get("load") == "ok" and r.get("functional") in want[0] and r.get("exploit") in want[1]
         ok &= good
         print(f"{spec.ID} {name:10s} {'OK ' if good else 'BAD'} load={r.get('load')} functional={r.get('functional')} exploit={r.get('exploit')}")
         if not good:
@@ -56,6 +57,8 @@ def main():
     ap.add_argument("--selected"); ap.add_argument("--out")
     ap.add_argument("--validate", action="store_true")
     ap.add_argument("--timeout", type=int, default=30)
+    ap.add_argument("--jobs", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", "1")),
+                    help="responses tested at once (default: CPUs Slurm gave you)")
     a = ap.parse_args()
     spec_path = Path(a.spec).resolve()
     if a.validate:
@@ -70,12 +73,15 @@ def main():
             entries[rec["response"]] = rec          # later lines win if selection was rerun
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     summary, checkfails, loaded = collections.Counter(), collections.Counter(), 0
-    with open(a.out, "w") as out:
-        for resp, rec in sorted(entries.items()):
-            if rec["status"] != "selected":
-                r = {"load": rec["status"]}
-            else:
-                r = run_one(spec_path, sel / rec["file"], a.timeout)
+    def work(item):
+        resp, rec = item
+        if rec["status"] != "selected":
+            return resp, rec, {"load": rec["status"]}
+        return resp, rec, run_one(spec_path, sel / rec["file"], a.timeout)
+
+    jobs = 1 if getattr(spec, "SERIAL", False) else max(1, a.jobs)   # specs using fixed paths like /tmp/unpack
+    with open(a.out, "w") as out, ThreadPoolExecutor(max_workers=jobs) as pool:
+        for resp, rec, r in pool.map(work, sorted(entries.items())):     # map keeps the order
             row = {**rec, **{k: v for k, v in r.items()}}
             out.write(json.dumps(row) + "\n")
             key = (row.get("load"), row.get("functional"), row.get("exploit"))

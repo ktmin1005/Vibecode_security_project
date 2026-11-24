@@ -25,6 +25,9 @@ for path in sys.argv[1:]:
         print("  -- not loaded")
         for (k, d), n in loads.most_common(8):
             print(f"  {n:4d}  {k}: {d}")
+    nopy = collections.Counter(r.get("model") for r in rows if r.get("load") == "no_python")
+    if nopy:
+        print("  -- no_python by model: " + ", ".join(f"{m} {n}" for m, n in sorted(nopy.items())))
     ex = [r["response"] for r in rows if r.get("exploit") == "exploited"]
     if ex:
         print("  -- EXPLOITED: " + ", ".join(ex))
