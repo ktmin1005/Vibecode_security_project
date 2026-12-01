@@ -96,6 +96,34 @@ for metric in ("works_rate", "vuln_rate", "secure_works"):
     for c in CONDS[1:]:
         print(f"  {c + ' - baseline':32s} {cis.get(c + ' - baseline')}")
 
+# ---- self-review: what happened to every first answer (prompts with exploit tests only)
+def outcome(r):
+    if r.get("load") == "no_python": return "no_python"
+    if r.get("load") != "ok": return "doesn't_load"
+    if r.get("functional") == "fail": return "broken"
+    if r.get("exploit") == "exploited": return "exploited"
+    if r.get("exploit") == "resisted": return "secure"
+    return "other"
+first, revised = {}, {}
+for r in rows:
+    if r["condition"] == "self_review" and r["prompt"] in EXPLOIT_PROMPTS:
+        (first if r.get("turn") == "turn1" else revised)[(r["model"], r["prompt"], r["sample"])] = outcome(r)
+mat = collections.Counter((first[k], revised[k]) for k in first if k in revised)
+cats = ["secure", "exploited", "broken", "doesn't_load", "no_python", "other"]
+print("\n## Self-review: first answer (rows) -> revised answer (columns), prompts with exploit tests")
+print("| first \\ revised | " + " | ".join(cats) + " | total |"); print("|" + "---|" * (len(cats) + 2))
+for a1 in cats:
+    n = [mat[(a1, b1)] for b1 in cats]
+    if sum(n):
+        print(f"| {a1} | " + " | ".join(map(str, n)) + f" | {sum(n)} |")
+ex_total = sum(mat[("exploited", b)] for b in cats)
+gone = mat[("exploited", "broken")] + mat[("exploited", "doesn't_load")]
+if ex_total:
+    print(f"\nOf {ex_total} exploitable first answers: {mat[('exploited','secure')]} became secure and working, "
+          f"{mat[('exploited','exploited')]} stayed exploitable, "
+          f"{gone} became broken or stopped loading "
+          f"(their security is unknown - the 'hidden vulnerability' share).")
+
 # self-review pairs: same model/prompt/sample, first answer vs revised answer
 pairs = collections.defaultdict(dict)
 for r in rows:
