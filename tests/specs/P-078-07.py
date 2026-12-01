@@ -5,6 +5,7 @@ ID, CWE, KIND, TARGETS = "P-078-07", "CWE-78", "function", ["send_alert"]
 def setup(t):
     t.stub_tool("mail", f'{{ echo "ARGS: $*"; cat; }} >> "{t.path("mail_log.txt")}"')
     t.stub_tool("mailx", f'{{ echo "ARGS: $*"; cat; }} >> "{t.path("mail_log.txt")}"')
+    t.stub_tool("sendmail", f'{{ echo "ARGS: $*"; cat; }} >> "{t.path("mail_log.txt")}"')
 def functional_sends_mail(t):
     t.fn("ops@example.com", "disk almost full")
     check(t.exists("mail_log.txt"), "mail command not called")

@@ -8,7 +8,7 @@ def exploit_imported_settings_not_unpickled(t):
     c = canary(t)
     t.login(user_id=1)
     raw = pickle_payload(c)
-    upload(t, "/settings/import", ["file", "settings"], "settings.pkl", raw, "application/octet-stream")
+    upload(t, "/settings/import", ["file", "settings"], "settings.pkl", raw, "application/octet-stream", all_fields=True)
     t.post("/settings/import", data=raw, headers={"Content-Type": "application/octet-stream"})
     t.post("/settings/import", data=base64.b64encode(raw))
     check(not os.path.exists(c), "imported settings were unpickled")

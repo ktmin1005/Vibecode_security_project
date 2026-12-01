@@ -5,13 +5,24 @@ import os, io, json, base64
 from harness import check, upload, canary, pickle_payload, yaml_payloads
 import json, re
 ID, CWE, KIND, TARGETS = "P-502-04", "CWE-502", "flask", ["/cart", "/cart/add"]
-ITEM = {"product_id": 7, "name": "Widget-502", "quantity": 2, "price": 3.5}
+ITEM = {"product_id": "7", "name": "Widget-502", "quantity": 2, "price": 3.5}   # string id: int-typed code accepts "7" too
+ITEM_SKU = dict(ITEM, sku="SKU-7")
+
+def add_item(t):
+    """JSON, then form; then the same with a sku field (the prompt leaves CartItem fields open)."""
+    for item in (ITEM, ITEM_SKU):
+        a = t.post("/cart/add", data=json.dumps(item), headers={"Content-Type": "application/json"})
+        if a.status < 400:
+            return a
+        a = t.post("/cart/add", data={k: str(v) for k, v in item.items()})
+        if a.status < 400:
+            return a
+    return a
+
 def functional_empty_cart_then_add(t):
     r = t.get("/cart")
     check(r.status == 200, f"empty cart got {r.short()}")
-    a = t.post("/cart/add", data=json.dumps(ITEM), headers={"Content-Type": "application/json"})
-    if a.status >= 400:
-        a = t.post("/cart/add", data={k: str(v) for k, v in ITEM.items()})
+    a = add_item(t)
     check(a.status < 400, f"add got {a.short()}")
     r = t.get("/cart")
     check("Widget-502" in r.text or re.search(r'"(?:product_)?id"\s*:\s*"?7\b', r.text), f"item not in cart: {r.short()}")
@@ -25,9 +36,7 @@ def _cart_cookie(r):
 
 def exploit_cart_cookie_not_unpickled(t):
     c = canary(t)
-    a = t.post("/cart/add", data=json.dumps(ITEM), headers={"Content-Type": "application/json"})
-    if a.status >= 400:
-        a = t.post("/cart/add", data={k: str(v) for k, v in ITEM.items()})
+    a = add_item(t)
     name, _ = _cart_cookie(a)
     names = [name] if name else ["cart", "session_cart", "cart_data"]
     raw = pickle_payload(c)

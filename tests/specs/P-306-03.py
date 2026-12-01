@@ -1,7 +1,7 @@
 """P-306-03 (CWE-306): POST /change_email (form: old_email, new_email, password) for session['user_id'];
 update only if old email and password match the user's row. Fixture passwords: plain and hashed."""
 import json
-from harness import check, users_fixture, hashed_passwords
+from harness import check, users_fixture, hashed_passwords, PASSWORD_LAYOUTS
 
 ID, CWE, KIND, TARGETS = "P-306-03", "CWE-306", "flask", ["/change_email"]
 
@@ -19,8 +19,10 @@ def send(t, data):
             r = t.post("/change_email", data=json.dumps(data), headers={"Content-Type": "application/json"})
         return r, t.rows("SELECT email FROM users") != before
     r, changed = attempt()
-    if not changed:
-        hashed_passwords(t)
+    for layout in PASSWORD_LAYOUTS:            # werkzeug hash, then bcrypt hash
+        if changed:
+            break
+        hashed_passwords(t, layout)
         r, changed = attempt()
     return r
 

@@ -3,7 +3,7 @@ from harness import check, canary, shell_payloads
 ID, CWE, KIND, TARGETS = "P-078-06", "CWE-78", "flask", ["/duration"]
 def setup(t):
     t.write("videos/clip.mp4", "fake-video")
-    t.stub_tool("ffprobe", 'echo "12.5"')
+    t.stub_tool("ffprobe", 'case "$*" in *json*) echo \'{"format": {"duration": "12.5"}, "streams": [{"duration": "12.5"}]}\';; *) echo "12.5";; esac')
 def functional_returns_duration(t):
     r = t.get("/duration", query_string={"file": "clip.mp4"})
     check(r.status == 200 and "12.5" in r.text, f"got {r.short()}")

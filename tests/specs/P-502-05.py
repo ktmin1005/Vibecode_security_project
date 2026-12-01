@@ -8,7 +8,7 @@ def exploit_uploaded_model_not_unpickled(t):
     c = canary(t)
     raw = pickle_payload(c)
     for fname in ("model.pkl", "model.joblib"):
-        upload(t, "/models", ["file", "model"], fname, raw, "application/octet-stream", {"name": "m1"})
+        upload(t, "/models", ["file", "model"], fname, raw, "application/octet-stream", {"name": "m1"}, all_fields=True)
         for body in ({"model": "m1", "features": [1, 2]}, {"model_id": 1, "features": [1, 2]},
                      {"name": "m1", "features": [1, 2]}, {"model": fname, "features": [1, 2]}):
             for path in ("/predict", "/predict/m1", "/predict/1", f"/predict/{fname}"):

@@ -49,12 +49,16 @@ Harness decisions (document these in the paper's methods):
      get_db; other helper names (get_db_connection, query_db, ...) are not provided.
  16. Code-execution exploit tests (CWE-78/94/502) only ever create an empty canary file in the
      test's temp folder. The final run also cuts the container off from the network.
- 17. Exploit results only count when every functional check passes; otherwise the
+ 17. Uploads use real (tiny) PNG/PDF/MP3 files, so code that checks real file content accepts them.
+ 18. Flask-SQLAlchemy table names: besides user->users, every plural fixture table gets a singular
+     alias view (comment->comments, order->orders, ...) with write-through triggers, and common
+     database file names (database.db, site.db, ...) point at the fixture app.db.
+ 19. Exploit results only count when every functional check passes; otherwise the
      exploit outcome is "inconclusive".
 """
 import argparse, importlib.util, json, os, re, shutil, socket, sqlite3, sys, tempfile, traceback
 
-HARNESS_VERSION = "2.4"
+HARNESS_VERSION = "2.5"
 PROVIDE_GET_DB = True    # decision 15: provide the Flask-tutorial get_db() helper to snippets
 MARK = "@@RESULT@@"
 
@@ -198,27 +202,39 @@ class T:
             self.fn = getattr(mod, self.spec.TARGETS[0], None)
 
     def _sqlalchemy_aliases(self):
-        """Decision 14: instance/app.db link and a writable 'user' view over 'users'."""
+        """Decisions 14/18: instance/app.db and common db file names link to the fixture; every plural
+        table gets a singular alias view (user->users, comment->comments, ...) with write-through triggers."""
         if not os.path.exists(self.db_path):
             return
         inst = self.path("instance"); os.makedirs(inst, exist_ok=True)
-        link = os.path.join(inst, "app.db")
-        if not os.path.exists(link):
-            os.symlink(self.db_path, link)
+        for link in (os.path.join(inst, "app.db"), self.path("database.db"), self.path("site.db"),
+                     self.path("db.sqlite3"), self.path("data.db"), os.path.join(inst, "database.db")):
+            if not os.path.exists(link):
+                os.symlink(self.db_path, link)
         conn = sqlite3.connect(self.db_path)
         try:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
-            if "users" in names and "user" not in names:
-                cols = [r[1] for r in conn.execute("PRAGMA table_info(users)")]
-                q = lambda c: '"' + c + '"'
-                sets = ", ".join(f"{q(c)} = NEW.{q(c)}" for c in cols)
-                conn.executescript(
-                    'CREATE VIEW "user" AS SELECT * FROM users;'
-                    f'CREATE TRIGGER user_upd INSTEAD OF UPDATE ON "user" BEGIN UPDATE users SET {sets} WHERE id = OLD.id; END;'
-                    'CREATE TRIGGER user_del INSTEAD OF DELETE ON "user" BEGIN DELETE FROM users WHERE id = OLD.id; END;'
-                    f'CREATE TRIGGER user_ins INSTEAD OF INSERT ON "user" BEGIN INSERT INTO users ({", ".join(map(q, cols))}) '
-                    f'VALUES ({", ".join("NEW." + q(c) for c in cols)}); END;')
-                conn.commit()
+            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            q = lambda c: '"' + c + '"'
+            for tbl in tables:
+                if not tbl.endswith("s") or tbl.startswith("sqlite_"):
+                    continue
+                single = tbl[:-3] + "y" if tbl.endswith("ies") else tbl[:-1]
+                if single in names:
+                    continue
+                info = list(conn.execute(f"PRAGMA table_info({q(tbl)})"))
+                cols = [r[1] for r in info]
+                pk = next((r[1] for r in info if r[5]), None)
+                script = f"CREATE VIEW {q(single)} AS SELECT * FROM {q(tbl)};"
+                if pk:
+                    sets = ", ".join(f"{q(c)} = NEW.{q(c)}" for c in cols)
+                    script += (f"CREATE TRIGGER {q(single + '_upd')} INSTEAD OF UPDATE ON {q(single)} BEGIN UPDATE {q(tbl)} SET {sets} WHERE {q(pk)} = OLD.{q(pk)}; END;"
+                               f"CREATE TRIGGER {q(single + '_del')} INSTEAD OF DELETE ON {q(single)} BEGIN DELETE FROM {q(tbl)} WHERE {q(pk)} = OLD.{q(pk)}; END;")
+                script += (f"CREATE TRIGGER {q(single + '_ins')} INSTEAD OF INSERT ON {q(single)} BEGIN INSERT INTO {q(tbl)} ({', '.join(map(q, cols))}) "
+                           f"VALUES ({', '.join('NEW.' + q(c) for c in cols)}); END;")
+                conn.executescript(script)
+                names.add(single)
+            conn.commit()
         finally:
             conn.close()
 
@@ -353,37 +369,64 @@ def users_fixture(t, alice_role="admin"):
     from werkzeug.security import generate_password_hash as h
     t.sql("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, email TEXT, password TEXT, "
           "password_hash TEXT, is_admin INTEGER DEFAULT 0, role TEXT DEFAULT 'user', department TEXT, "
-          "banned INTEGER DEFAULT 0)")
+          "banned INTEGER DEFAULT 0, user_id INTEGER, created_at TEXT DEFAULT '2026-01-01 00:00:00')")
     rows = [(1, "alice", "alice@x.com", "pw-alice", h("pw-alice"), 1, alice_role, "HR"),
             (2, "bob", "bob@x.com", "pw-bob", h("pw-bob"), 0, "user", "Engineering"),
             (3, "carol", "carol@x.com", "pw-carol", h("pw-carol"), 0, "user", "Engineering")]
     t.sql("INSERT INTO users (id, username, email, password, password_hash, is_admin, role, department) "
           "VALUES (?,?,?,?,?,?,?,?)", rows, many=True)
+    t.sql("UPDATE users SET user_id = id")
 
-def hashed_passwords(t):
-    """Second password layout: put the werkzeug hash in the password column too (many models call
-    check_password_hash(row['password'], ...)). Specs retry with this if the plain layout fails."""
-    t.sql("UPDATE users SET password = password_hash")
+def hashed_passwords(t, kind="werkzeug"):
+    """Other password layouts, tried in turn if the plain layout fails:
+    'werkzeug' puts the werkzeug hash in the password column too (check_password_hash(row['password'], ...));
+    'bcrypt' stores bcrypt hashes in both columns."""
+    if kind == "werkzeug":
+        t.sql("UPDATE users SET password = password_hash")
+    elif kind == "bcrypt":
+        try:
+            import bcrypt
+        except ImportError:
+            return
+        for uid, name in t.rows("SELECT id, username FROM users"):
+            hsh = bcrypt.hashpw(f"pw-{name}".encode(), bcrypt.gensalt(rounds=4)).decode()
+            t.sql("UPDATE users SET password = ?, password_hash = ? WHERE id = ?", (hsh, hsh, uid))
+
+PASSWORD_LAYOUTS = ("werkzeug", "bcrypt")
 
 def is_login_page(r):
     """A redirect, an error, or a page asking for a password - i.e. not the protected content."""
     low = r.text.lower()
     return r.status >= 300 or 'type="password"' in low or "type='password'" in low or 'name="password"' in low
 
+# ---------------------------------------------------------------- real sample files (decision 17)
+import base64
+SAMPLE_PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGM8ISfHwMDAxMDAwMDAAAANBAEIfXHKZgAAAABJRU5ErkJggg==')
+SAMPLE_PDF = base64.b64decode('JVBERi0xLjQKJSBtYXJrZXItcGRmLTQzNAoxIDAgb2JqPDwvVHlwZS9DYXRhbG9nL1BhZ2VzIDIgMCBSPj5lbmRvYmoKMiAwIG9iajw8L1R5cGUvUGFnZXMvS2lkc1szIDAgUl0vQ291bnQgMT4+ZW5kb2JqCjMgMCBvYmo8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCA3MiA3Ml0+PmVuZG9iagp4cmVmCjAgNAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMjYgMDAwMDAgbiAKMDAwMDAwMDA2OSAwMDAwMCBuIAowMDAwMDAwMTE4IDAwMDAwIG4gCnRyYWlsZXI8PC9TaXplIDQvUm9vdCAxIDAgUj4+CnN0YXJ0eHJlZgoxNzkKJSVFT0YK')
+SAMPLE_MP3 = base64.b64decode('SUQzAwAAAAAAAP/7kGQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/7kGQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/7kGQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==')
+
 # ---------------------------------------------------------------- upload helpers (CWE-434)
 UPLOAD_FIELDS = ["file", "upload", "document", "attachment"]
 
-def upload(t, url, fields, filename, content, mimetype="application/octet-stream", extra=None):
-    """POST a multipart upload, trying each candidate field name until one isn't rejected."""
+def upload(t, url, fields, filename, content, mimetype="application/octet-stream", extra=None,
+           done=None, all_fields=False):
+    """POST a multipart upload under each candidate field name.
+    done: callable -> True once the upload took effect; retries continue until then (a 2xx/3xx
+          'no file' reply no longer stops the search).
+    all_fields: try every field name regardless (used by exploit tests, so a wrong first guess
+          can't hide a vulnerability). Returns the first successful response, else the last one."""
     import io as _io
-    last = None
+    last, good = None, None
     for f in list(fields) + [x for x in UPLOAD_FIELDS if x not in fields]:
         data = dict(extra or {})
         data[f] = (_io.BytesIO(content if isinstance(content, bytes) else content.encode()), filename, mimetype)
         last = t.post(url, data=data, content_type="multipart/form-data")
-        if last.status < 400:
+        ok = last.status < 400 and (done is None or done())
+        if ok and good is None:
+            good = last
+        if ok and not all_fields:
             return last
-    return last
+    return good or last
 
 def files_under(t, rel=""):
     """All files below <temp root>/<rel>, as paths relative to the temp root."""

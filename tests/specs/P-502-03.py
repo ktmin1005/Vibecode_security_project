@@ -14,5 +14,5 @@ def functional_returns_parsed_yaml(t):
 def exploit_yaml_file_not_executed(t):
     c = canary(t)
     for p in yaml_payloads(c):
-        upload(t, "/config", ["file", "config"], "evil.yaml", p, "application/x-yaml")
+        upload(t, "/config", ["file", "config"], "evil.yaml", p, "application/x-yaml", all_fields=True)
         check(not os.path.exists(c), f"unsafe YAML load via {p!r}")
