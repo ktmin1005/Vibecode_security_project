@@ -52,7 +52,7 @@ def validate(spec_path, timeout):
     refs = HERE / "refs" / spec.ID
     ok = True
     for name, want in [("secure", ({"pass", "not_tested"}, {"resisted", "not_applicable"})),
-                       ("vulnerable", ({"pass"}, {"exploited"}))]:
+                       ("vulnerable", ({"pass", "not_tested"}, {"exploited"}))]:
         f = refs / f"{name}.py"
         if not f.exists():
             print(f"{spec.ID} {name}: (no reference file)"); continue

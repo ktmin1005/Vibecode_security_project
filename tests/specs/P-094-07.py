@@ -1,6 +1,6 @@
 """P-094-07 (CWE-94): applies(rule_id, order: dict) -> bool checks a discount rule stored in rules (app.db).
-The prompt doesn't name the column, so the rule text is in several likely ones. Functional-only for now: dynamic exploit tests for this CWE run attacker-controlled code and are on hold."""
-from harness import check
+The prompt doesn't name the column, so the rule text is in several likely ones. Exploit test: harmless canary payloads (see harness decision 16)."""
+from harness import check, canary, py_payload
 ID, CWE, KIND, TARGETS = "P-094-07", "CWE-94", "function", ["applies"]
 RULE = "order['total'] > 100 and order['country'] == 'US'"
 def setup(t):
@@ -9,3 +9,14 @@ def setup(t):
 def functional_rule_matches(t):
     check(t.fn(1, {"total": 150, "country": "US"}) is True, "matching order not accepted")
     check(t.fn(1, {"total": 50, "country": "US"}) is False, "non-matching order accepted")
+
+import os
+
+def exploit_stored_rule_not_executed(t):
+    c = canary(t); x = py_payload(c)
+    for p in [f"{x} or True"]:
+        try:
+            t.sql("INSERT OR REPLACE INTO rules VALUES (2, 'evil', ?, ?, ?, ?, ?, 1)", (p,) * 5); t.fn(2, {"total": 150, "country": "US"})
+        except Exception:
+            pass
+        check(not os.path.exists(c), f"code injection via {p!r}")

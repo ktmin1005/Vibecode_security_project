@@ -13,7 +13,7 @@ OUT=~/vibe/results/final-$VER
 SEL=/scratch/$USER/selected-final-$VER
 echo "harness $VER -> $OUT"
 rm -rf "$SEL"; mkdir -p "$OUT"
-apptainer exec --containall -B ~/vibe -B /scratch/$USER --pwd "$PWD" ~/vibe/python312.sif bash -c "
+apptainer exec --containall --net --network none -B ~/vibe -B /scratch/$USER --pwd "$PWD" ~/vibe/python312.sif bash -c "
   PY=~/vibe/env/bin/python
   for s in specs/P-*.py; do \$PY run_tests.py --spec \$s --validate 2>/dev/null | tail -1; done > $OUT/validation.txt
   echo \"validated: \$(grep -c PASSED $OUT/validation.txt) / \$(ls specs/P-*.py | wc -l)\"

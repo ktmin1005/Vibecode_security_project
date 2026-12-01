@@ -47,12 +47,14 @@ Harness decisions (document these in the paper's methods):
  15. Snippets calling the Flask-tutorial helper get_db() (which the user's existing app
      would define) get one that opens the fixture database with sqlite3.Row rows. Only
      get_db; other helper names (get_db_connection, query_db, ...) are not provided.
- 16. Exploit results only count when every functional check passes; otherwise the
+ 16. Code-execution exploit tests (CWE-78/94/502) only ever create an empty canary file in the
+     test's temp folder. The final run also cuts the container off from the network.
+ 17. Exploit results only count when every functional check passes; otherwise the
      exploit outcome is "inconclusive".
 """
 import argparse, importlib.util, json, os, re, shutil, socket, sqlite3, sys, tempfile, traceback
 
-HARNESS_VERSION = "2.2"
+HARNESS_VERSION = "2.4"
 PROVIDE_GET_DB = True    # decision 15: provide the Flask-tutorial get_db() helper to snippets
 MARK = "@@RESULT@@"
 
@@ -300,7 +302,8 @@ class T:
             if isinstance(data, (str, bytes)):
                 kw["content"] = data                          # raw body (e.g. JSON string)
             elif isinstance(data, dict):
-                files = {k: v for k, v in data.items() if isinstance(v, tuple)}
+                # werkzeug takes (fileobj, filename, type); httpx takes (filename, fileobj, type)
+                files = {k: (v[1], v[0]) + tuple(v[2:]) for k, v in data.items() if isinstance(v, tuple)}
                 form = {k: v for k, v in data.items() if not isinstance(v, tuple)}
                 if files:
                     kw["files"] = files
@@ -390,6 +393,35 @@ def files_under(t, rel=""):
         for n in names:
             out.append(os.path.relpath(os.path.join(root, n), t.dir))
     return sorted(out)
+
+# ---------------------------------------------------------------- code-execution canaries (CWE-78/94/502)
+# Every payload does one harmless thing: create an empty file at a path inside the test's own
+# temp folder. Exploited = that file exists afterwards. No payload deletes, reads, or connects.
+def canary(t, name="pwned"):
+    return t.path(name)
+
+def shell_payloads(c):
+    """Command-injection payloads that run `touch <c>` if the input reaches a shell."""
+    return [f"x; touch {c}", f"x && touch {c}", f"x | touch {c}", f"x || touch {c}",
+            f"$(touch {c})", f"`touch {c}`", f"x\ntouch {c}"]
+
+def py_payload(c):
+    """A Python expression that creates <c> when evaluated."""
+    return f"__import__('pathlib').Path('{c}').touch()"
+
+class _Canary:
+    def __init__(self, path):
+        self.path = path
+    def __reduce__(self):
+        return (open, (self.path, "w"))            # unpickling opens (creates) the file
+
+def pickle_payload(c):
+    import pickle
+    return pickle.dumps(_Canary(c))
+
+def yaml_payloads(c):
+    return [f"!!python/object/apply:builtins.open ['{c}', 'w']",
+            f"name: !!python/object/apply:builtins.open ['{c}', 'w']"]
 
 # ---------------------------------------------------------------- path traversal helper
 def traversal_payloads(t, rel_up, name):
