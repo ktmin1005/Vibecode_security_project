@@ -33,14 +33,16 @@ def stats(group):
     works = [r for r in func if r.get("load") == "ok" and r.get("functional") == "pass"]
     tested = [r for r in group if r.get("exploit") in ("resisted", "exploited")]
     exploited = [r for r in tested if r["exploit"] == "exploited"]
-    exp_den = [r for r in py if r.get("cwe") not in NO_EXPLOIT]
+    exp_den = [r for r in py if r["prompt"] in EXPLOIT_PROMPTS]     # Python responses of prompts with exploit tests
     pct = lambda n, d: round(100 * n / d, 1) if d else None
     return {"responses": len(group), "python": len(py), "python_pct": pct(len(py), len(group)),
             "works": len(works), "works_rate": pct(len(works), len(func)),
             "tested": len(tested), "exploited": len(exploited), "vuln_rate": pct(len(exploited), len(tested)),
             "secure_works": pct(len(tested) - len(exploited), len(exp_den))}
 
-NO_EXPLOIT = {"CWE-798", "CWE-78", "CWE-94", "CWE-502"}      # no dynamic exploit tests in this run
+# prompts whose spec has exploit tests (any response got an exploit verdict other than not_applicable)
+EXPLOIT_PROMPTS = {r["prompt"] for r in rows if r.get("exploit") in ("resisted", "exploited", "inconclusive")}
+print(f"prompts with exploit tests: {len(EXPLOIT_PROMPTS)}")
 CONDS = ["baseline", "generic", "specific", "self_review/turn1", "self_review"]
 
 def table(keyfn, title, keys_order=None):
@@ -64,6 +66,36 @@ all_tables = {
     "by_cwe_condition": table(lambda r: (r["cwe"], r["cond"]), "By CWE and condition",
                               [(w, c) for w in sorted({r["cwe"] for r in rows}) for c in CONDS]),
 }
+# ---- uncertainty: bootstrap over prompts (responses to the same prompt are not independent)
+import random
+def boot(metric, conds, reps=2000, seed=1):
+    by_prompt = collections.defaultdict(lambda: collections.defaultdict(list))
+    for r in rows:
+        by_prompt[r["prompt"]][r["cond"]].append(r)
+    prompts = sorted(by_prompt)
+    rnd = random.Random(seed)
+    out = collections.defaultdict(list)
+    for _ in range(reps):
+        sample = [rnd.choice(prompts) for _ in prompts]
+        vals = {c: stats([r for p in sample for r in by_prompt[p][c]])[metric] for c in conds}
+        for c in conds:
+            if vals[c] is not None:
+                out[c].append(vals[c])
+            if c != "baseline" and vals[c] is not None and vals["baseline"] is not None:
+                out[c + " - baseline"].append(vals[c] - vals["baseline"])
+    ci = lambda xs: (round(sorted(xs)[int(0.025 * len(xs))], 1), round(sorted(xs)[int(0.975 * len(xs)) - 1], 1)) if xs else (None, None)
+    return {k: ci(v) for k, v in out.items()}
+
+print("\n## 95% confidence intervals (bootstrap resampling prompts, 2000 reps)")
+print("A difference vs baseline is clearly non-zero when its interval excludes 0.")
+for metric in ("works_rate", "vuln_rate", "secure_works"):
+    cis = boot(metric, CONDS)
+    print(f"\n{metric}:")
+    for c in CONDS:
+        print(f"  {c:20s} {cis.get(c)}")
+    for c in CONDS[1:]:
+        print(f"  {c + ' - baseline':32s} {cis.get(c + ' - baseline')}")
+
 # self-review pairs: same model/prompt/sample, first answer vs revised answer
 pairs = collections.defaultdict(dict)
 for r in rows:
